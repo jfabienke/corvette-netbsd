@@ -1,0 +1,589 @@
+/*
+ * Production-code host regression harness for driver/corv_mca.c.
+ * Compiles and executes the REAL production corv_mca.c functions against
+ * lightweight NetBSD kernel stubs to verify C1, C2, H3, CHECK CONDITION,
+ * CDB validation, callout draining, residuals, and 18-device LRU eviction.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Minimal NetBSD kernel stubs for compiling driver/corv_mca.c ---- */
+#ifndef __packed
+#define __packed __attribute__((__packed__))
+#endif
+#define __KERNEL_RCSID(n, s)
+#define KASSERT(x) assert(x)
+#define CFATTACH_DECL_NEW(name, sz, m, a, d, act) \
+	static int (*const _cf_match_##name)(device_t, cfdata_t, void *) = (m); \
+	static void (*const _cf_attach_##name)(device_t, device_t, void *) = (a)
+#define CFARGS_NONE 0
+#define PAGE_SIZE 4096
+#define IPL_BIO 5
+#define MUTEX_DEFAULT 0
+#define CALLOUT_MPSAFE 1
+#define BUS_DMA_NOWAIT 0x01
+#define BUS_DMA_WAITOK 0x00
+#define BUS_DMA_ALLOCNOW 0x02
+#define BUS_DMA_COHERENT 0x04
+#define BUS_DMASYNC_PREREAD 0x01
+#define BUS_DMASYNC_POSTREAD 0x02
+#define BUS_DMASYNC_PREWRITE 0x04
+#define BUS_DMASYNC_POSTWRITE 0x08
+
+#ifndef htole16
+#define htole16(x) ((uint16_t)(x))
+#endif
+#ifndef htole32
+#define htole32(x) ((uint32_t)(x))
+#endif
+#ifndef le16toh
+#define le16toh(x) ((uint16_t)(x))
+#endif
+#ifndef le32toh
+#define le32toh(x) ((uint32_t)(x))
+#endif
+
+static inline unsigned int uimin(unsigned int a, unsigned int b) { return a < b ? a : b; }
+static inline unsigned int uimax(unsigned int a, unsigned int b) { return a > b ? a : b; }
+static inline int mstohz(int ms) { return ms; }
+
+typedef void *device_t;
+typedef void *cfdata_t;
+typedef int bus_space_tag_t;
+typedef int bus_space_handle_t;
+typedef uintptr_t bus_addr_t;
+typedef size_t bus_size_t;
+typedef void *mca_chipset_tag_t;
+typedef struct { int locked; } kmutex_t;
+typedef struct { bool pending; bool fired; void (*fn)(void *); void *arg; } callout_t;
+
+struct x86_bus_dma_tag { int is32; };
+typedef struct x86_bus_dma_tag *bus_dma_tag_t;
+static struct x86_bus_dma_tag mca32_bus_dma_tag __attribute__((unused)) = { .is32 = 1 };
+
+typedef struct { bus_addr_t ds_addr; bus_size_t ds_len; } bus_dma_segment_t;
+struct stub_dmamap {
+	int dm_nsegs;
+	bus_size_t dm_mapsize;
+	bus_dma_segment_t dm_segs[32];
+	bool loaded;
+};
+typedef struct stub_dmamap *bus_dmamap_t;
+
+struct buf { size_t b_bcount; };
+static void minphys(struct buf *bp) { (void)bp; }
+
+#define MCA_PRODUCT_IBM_SCSI2_FW	0x8efc
+#define MCA_PRODUCT_IBM_SCSI_CACHE	0x8eff
+#define MCA_PRODUCT_IBM_SCSI		0x8efe
+
+struct mca_attach_args {
+	bus_space_tag_t ma_iot;
+	bus_dma_tag_t ma_dmat;
+	mca_chipset_tag_t ma_mc;
+	int ma_slot;
+	int ma_pos[8];
+	int ma_id;
+};
+
+/* scsipi(9) minimal definitions */
+#define SCSI_OK		0x00
+#define SCSI_CHECK	0x02
+#define SCSI_BUSY	0x08
+#define SCSI_QUEUE_FULL	0x28
+
+#define XS_NOERROR		0
+#define XS_BUSY			2
+#define XS_SELTIMEOUT		3
+#define XS_TIMEOUT		4
+#define XS_RESET		5
+#define XS_DRIVER_STUFFUP	6
+#define XS_RESOURCE_SHORTAGE	7
+
+#define XS_CTL_NOSLEEP		0x0001
+#define XS_CTL_POLL		0x0002
+#define XS_CTL_DATA_IN		0x0010
+#define XS_CTL_DATA_OUT		0x0020
+
+typedef enum {
+	ADAPTER_REQ_RUN_XFER,
+	ADAPTER_REQ_GROW_RESOURCES,
+	ADAPTER_REQ_SET_XFER_MODE
+} scsipi_adapter_req_t;
+
+struct scsipi_channel;
+struct scsipi_adapter {
+	device_t adapt_dev;
+	int adapt_nchannels;
+	int adapt_openings;
+	int adapt_max_periph;
+	void (*adapt_request)(struct scsipi_channel *, scsipi_adapter_req_t, void *);
+	void (*adapt_minphys)(struct buf *);
+};
+struct scsipi_bustype { int dummy; };
+static struct scsipi_bustype scsi_bustype;
+struct scsipi_channel {
+	struct scsipi_adapter *chan_adapter;
+	struct scsipi_bustype *chan_bustype;
+	int chan_channel;
+	int chan_ntargets;
+	int chan_nluns;
+	int chan_id;
+};
+struct scsipi_periph {
+	int periph_target;
+	int periph_lun;
+};
+struct scsipi_xfer {
+	struct scsipi_periph *xs_periph;
+	int xs_control;
+	uint8_t cmd[16];
+	int cmdlen;
+	void *data;
+	int datalen;
+	int resid;
+	int error;
+	uint8_t status;
+	int timeout;
+};
+
+/* ---- Test instrumentation & virtual register bank ---- */
+static struct {
+	uint8_t bsr;
+	uint8_t isr_queue[32];
+	int isr_head, isr_tail;
+	uint8_t bcr;
+	uint32_t cir;
+	uint8_t last_attn;
+	int unload_count;
+	int done_count;
+	struct scsipi_xfer *last_done_xs;
+	bool fail_hw_reset;
+	bool fail_remove_ldn;
+	bool auto_imm_ack;
+	bool force_callout_expired;
+	void (*on_scsipi_done)(struct scsipi_xfer *);
+	int assign_remove_count;
+	int assign_set_count;
+} g_hw;
+
+static void
+hw_push_isr(uint8_t isr)
+{
+	g_hw.isr_queue[g_hw.isr_tail++ % 32] = isr;
+	g_hw.bsr |= 0x02; /* CORV_BSR_INTR_REQ */
+}
+
+static void
+hw_reset_state(void)
+{
+	memset(&g_hw, 0, sizeof(g_hw));
+	g_hw.bsr = 0x04; /* CORV_BSR_CMD_EMPTY */
+}
+
+static void *g_dev_priv;
+static void *device_private(device_t d) { (void)d; return g_dev_priv; }
+static void mutex_init(kmutex_t *m, int t, int ipl) { (void)t; (void)ipl; m->locked = 0; }
+static void mutex_destroy(kmutex_t *m) { (void)m; }
+static void mutex_enter(kmutex_t *m) { m->locked++; }
+static void mutex_exit(kmutex_t *m) { m->locked--; }
+static void callout_init(callout_t *c, unsigned f) { (void)f; memset(c, 0, sizeof(*c)); }
+static void callout_destroy(callout_t *c) { (void)c; }
+static void callout_reset(callout_t *c, int t, void (*fn)(void *), void *a) {
+	(void)t; c->pending = true; c->fired = false; c->fn = fn; c->arg = a;
+}
+static bool callout_stop(callout_t *c) {
+	bool exp = g_hw.force_callout_expired || c->fired;
+	c->pending = false;
+	c->fired = false;
+	return exp;
+}
+static void delay(int us) { (void)us; }
+static void aprint_normal(const char *fmt, ...) { (void)fmt; }
+static void aprint_normal_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
+static void aprint_verbose_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
+static void aprint_error_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
+static int scsiprint(void *a, const char *p) { (void)a; (void)p; return 0; }
+static void config_found(device_t d, void *a, int (*p)(void *, const char *), int f) {
+	(void)d; (void)a; (void)p; (void)f;
+}
+static int bus_space_map(bus_space_tag_t t, bus_addr_t a, bus_size_t s, int f, bus_space_handle_t *h) {
+	(void)t; (void)a; (void)s; (void)f; *h = 1; return 0;
+}
+static void bus_space_unmap(bus_space_tag_t t, bus_space_handle_t h, bus_size_t s) {
+	(void)t; (void)h; (void)s;
+}
+static void *mca_intr_establish(mca_chipset_tag_t mc, int irq, int ipl, int (*fn)(void *), void *arg) {
+	(void)mc; (void)irq; (void)ipl; (void)fn; (void)arg; return (void *)1;
+}
+
+static uint8_t
+bus_space_read_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg)
+{
+	(void)t; (void)h;
+	if (reg == 7) /* BSR */
+		return g_hw.bsr;
+	if (reg == 6) /* ISR */
+		return (g_hw.isr_head < g_hw.isr_tail) ?
+		    g_hw.isr_queue[g_hw.isr_head % 32] : 0;
+	if (reg == 5) /* BCR */
+		return g_hw.bcr;
+	return 0;
+}
+
+static void
+bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8_t val)
+{
+	(void)t; (void)h;
+	if (reg == 5) { /* BCR */
+		uint8_t prev = g_hw.bcr;
+		g_hw.bcr = val;
+		if (val & 0x80) {
+			g_hw.isr_head = g_hw.isr_tail = 0;
+			g_hw.bsr = 0x01; /* BUSY */
+		} else if (prev & 0x80) {
+			if (!g_hw.fail_hw_reset) {
+				g_hw.bsr = 0x04;
+				hw_push_isr(0x0f); /* reset complete */
+			} else {
+				g_hw.bsr = 0x01; /* stuck BUSY, no ack */
+			}
+		}
+	} else if (reg == 4) { /* ATTN */
+		g_hw.last_attn = val;
+		uint8_t req = val & 0xf0;
+		if (req == 0xe0) { /* EOI */
+			if (g_hw.isr_head < g_hw.isr_tail)
+				g_hw.isr_head++;
+			if (g_hw.isr_head >= g_hw.isr_tail)
+				g_hw.bsr &= ~0x02;
+		} else if (req == 0x10) { /* IMM_CMD */
+			uint16_t cmd = (uint16_t)(g_hw.cir & 0xffff);
+			if (cmd == 0x040e) { /* ASSIGN */
+				bool is_rem = ((g_hw.cir >> 23) & 1) != 0;
+				if (is_rem) {
+					g_hw.assign_remove_count++;
+					if (g_hw.fail_remove_ldn)
+						hw_push_isr(0xc0 | 0x0f);
+					else if (g_hw.auto_imm_ack)
+						hw_push_isr(0xa0 | 0x0f);
+				} else {
+					g_hw.assign_set_count++;
+					if (g_hw.auto_imm_ack)
+						hw_push_isr(0xa0 | 0x0f);
+				}
+			}
+		}
+	}
+}
+
+static void
+bus_space_write_4(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint32_t val)
+{
+	(void)t; (void)h;
+	if (reg == 0)
+		g_hw.cir = val;
+}
+
+static int bus_dmamem_alloc(bus_dma_tag_t t, bus_size_t sz, bus_size_t al,
+    bus_size_t b, bus_dma_segment_t *s, int ns, int *rs, int fl) {
+	(void)t; (void)al; (void)b; (void)ns; (void)fl;
+	s[0].ds_addr = (bus_addr_t)calloc(1, sz);
+	s[0].ds_len = sz;
+	*rs = 1;
+	return 0;
+}
+static void bus_dmamem_free(bus_dma_tag_t t, bus_dma_segment_t *s, int ns) {
+	(void)t; (void)ns; free((void *)s[0].ds_addr);
+}
+static int bus_dmamem_map(bus_dma_tag_t t, bus_dma_segment_t *s, int ns,
+    bus_size_t sz, void **kvap, int fl) {
+	(void)t; (void)ns; (void)sz; (void)fl; *kvap = (void *)s[0].ds_addr; return 0;
+}
+static void bus_dmamem_unmap(bus_dma_tag_t t, void *kva, bus_size_t sz) {
+	(void)t; (void)kva; (void)sz;
+}
+static int bus_dmamap_create(bus_dma_tag_t t, bus_size_t sz, int ns,
+    bus_size_t msz, bus_size_t b, int fl, bus_dmamap_t *mp) {
+	(void)t; (void)sz; (void)ns; (void)msz; (void)b; (void)fl;
+	*mp = calloc(1, sizeof(**mp));
+	return 0;
+}
+static void bus_dmamap_destroy(bus_dma_tag_t t, bus_dmamap_t m) { (void)t; free(m); }
+static int bus_dmamap_load(bus_dma_tag_t t, bus_dmamap_t m, void *buf,
+    bus_size_t sz, void *p, int fl) {
+	(void)t; (void)p; (void)fl;
+	m->dm_nsegs = 1;
+	m->dm_mapsize = sz;
+	m->dm_segs[0].ds_addr = (bus_addr_t)(uintptr_t)buf;
+	m->dm_segs[0].ds_len = sz;
+	m->loaded = true;
+	return 0;
+}
+static void bus_dmamap_sync(bus_dma_tag_t t, bus_dmamap_t m, bus_addr_t o,
+    bus_size_t l, int ops) { (void)t; (void)m; (void)o; (void)l; (void)ops; }
+static void bus_dmamap_unload(bus_dma_tag_t t, bus_dmamap_t m) {
+	(void)t;
+	if (m->loaded) {
+		m->loaded = false;
+		g_hw.unload_count++;
+	}
+}
+static void scsipi_done(struct scsipi_xfer *xs) {
+	g_hw.done_count++;
+	g_hw.last_done_xs = xs;
+	if (g_hw.on_scsipi_done)
+		g_hw.on_scsipi_done(xs);
+}
+
+/* Include the REAL production NetBSD driver directly! */
+#define _SYS_CDEFS_H_
+#define _SYS_PARAM_H_
+#define _SYS_SYSTM_H_
+#define _SYS_DEVICE_H_
+#define _SYS_KERNEL_H_
+#define _SYS_BUF_H_
+#define _SYS_BUS_H_
+#define _SYS_CALLOUT_H_
+#define _SYS_ENDIAN_H_
+#define _SYS_INTR_H_
+#define _SYS_MUTEX_H_
+#define _DEV_SCSIPI_SCSI_ALL_H_
+#define _DEV_SCSIPI_SCSIPI_ALL_H_
+#define _DEV_SCSIPI_SCSICONF_H_
+#define _DEV_MCA_MCAREG_H_
+#define _DEV_MCA_MCAVAR_H_
+#define _DEV_MCA_MCADEVS_H_
+
+#include "../../driver/corv_mca.c"
+
+static void
+init_test_sc(struct corv_softc *sc, struct corv_dma_pool *pool,
+    struct stub_dmamap *pool_map, struct stub_dmamap ccb_maps[CORV_LDN_MAX])
+{
+	memset(sc, 0, sizeof(*sc));
+	memset(pool, 0, sizeof(*pool));
+	memset(pool_map, 0, sizeof(*pool_map));
+	memset(ccb_maps, 0, sizeof(struct stub_dmamap) * CORV_LDN_MAX);
+
+	g_dev_priv = sc;
+	sc->sc_dev = (device_t)1;
+	sc->sc_is_corvette = true;
+	sc->sc_adapter_id = 7;
+	sc->sc_ntargets = 16;
+	sc->sc_nbus = 1;
+	sc->sc_pool = pool;
+	sc->sc_pool_map = pool_map;
+	sc->sc_pool_paddr = (bus_addr_t)(uintptr_t)pool;
+	sc->sc_adapter.adapt_dev = sc->sc_dev;
+	sc->sc_chan[0].chan_adapter = &sc->sc_adapter;
+	sc->sc_chan[0].chan_channel = 0;
+
+	for (int i = 0; i < CORV_LDN_MAX; i++) {
+		sc->sc_ccbs[i].ccb_sc = sc;
+		sc->sc_ccbs[i].ccb_ldn = i;
+		sc->sc_ccbs[i].ccb_dmamap = &ccb_maps[i];
+	}
+}
+
+static struct corv_softc *g_reset_hook_sc;
+static void
+trigger_reset_during_done(struct scsipi_xfer *xs)
+{
+	(void)xs;
+	g_hw.on_scsipi_done = NULL;
+	/* Simulate timeout recovery resetting the HBA while ASSIGN dropped lock */
+	mutex_enter(&g_reset_hook_sc->sc_lock);
+	corv_hba_reset_locked(g_reset_hook_sc, 2);
+	mutex_exit(&g_reset_hook_sc->sc_lock);
+}
+
+int
+main(void)
+{
+	struct corv_softc sc;
+	struct corv_dma_pool pool;
+	struct stub_dmamap pool_map, ccb_maps[CORV_LDN_MAX];
+	uint8_t buf[512];
+	struct scsipi_periph periph = { .periph_target = 4, .periph_lun = 0 };
+	struct scsipi_xfer xs;
+
+	/* Suppress unused cfattach pointers */
+	(void)_cf_match_corv_mca;
+	(void)_cf_attach_corv_mca;
+
+	/* ---- T1 (C1): Failed hardware reset retains DMA & takes adapter offline ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.fail_hw_reset = true;
+	g_hw.auto_imm_ack = true;
+	memset(&xs, 0, sizeof(xs));
+	xs.xs_periph = &periph;
+	xs.xs_control = XS_CTL_DATA_IN;
+	xs.cmdlen = 10;
+	xs.data = buf;
+	xs.datalen = sizeof(buf);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(sc.sc_ldn[0].ldn_busy && ccb_maps[0].loaded);
+
+	mutex_enter(&sc.sc_lock);
+	corv_hba_reset_locked(&sc, 0);
+	mutex_exit(&sc.sc_lock);
+	assert(sc.sc_offline);
+	assert(g_hw.bcr == 0);
+	assert(g_hw.unload_count == 0);
+	assert(g_hw.done_count == 0);
+	assert(sc.sc_ldn[0].ldn_busy && ccb_maps[0].loaded);
+
+	/* New requests while offline must be rejected with XS_DRIVER_STUFFUP */
+	struct scsipi_xfer xs2 = xs;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs2);
+	assert(g_hw.done_count == 1 && xs2.error == XS_DRIVER_STUFFUP);
+	printf("[PASS] T1 (C1): Failed HW reset takes adapter offline, retains DMA, bcr=0\n");
+
+	/* ---- T2 (C1b): Post-reset REMOVE_LDN failure takes adapter offline ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	g_hw.fail_remove_ldn = true;
+	mutex_enter(&sc.sc_lock);
+	corv_hba_reset_locked(&sc, 0);
+	mutex_exit(&sc.sc_lock);
+	assert(sc.sc_offline && g_hw.bcr == 0);
+	assert(g_hw.unload_count == 1 && g_hw.done_count == 1);
+	printf("[PASS] T2 (C1b): Post-reset REMOVE_LDN failure takes adapter offline (bcr=0)\n");
+
+	/* ---- T3 (C2a): CMD_ERR during abort escalates to HW reset ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	g_hw.fail_hw_reset = true; /* Make escalation unmistakably observable */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
+	hw_push_isr(CORV_ISR_CMD_ERR | 0);
+	assert(corv_intr(&sc) == 1);
+	/* Must have escalated to reset (offline, DMA retained), NOT unloaded on CMD_ERR */
+	assert(sc.sc_offline && g_hw.unload_count == 0 && g_hw.done_count == 0);
+	printf("[PASS] T3 (C2a): CMD_ERR during abort escalates to reset without premature unload\n");
+
+	/* ---- T4 (C2b): SCB completion precedes abort ack -> blocks LDN reuse until IMM_OK ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	hw_push_isr(CORV_ISR_IMM_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_ldn[0].ldn_abort_ack_pending);
+	assert(!sc.sc_ldn[0].ldn_busy && g_hw.done_count == 1 && xs.error == XS_NOERROR);
+	/* Attempt to reuse LDN 0 for same (target 4, lun 0) MUST be blocked */
+	mutex_enter(&sc.sc_lock);
+	assert(corv_alloc_ldn(&sc, 0, 4, 0) == -1);
+	mutex_exit(&sc.sc_lock);
+	/* Delayed IMM_OK arrives and drains ldn_abort_ack_pending */
+	assert(corv_intr(&sc) == 1);
+	assert(!sc.sc_ldn[0].ldn_abort_ack_pending);
+	mutex_enter(&sc.sc_lock);
+	int reused = corv_alloc_ldn(&sc, 0, 4, 0);
+	assert(reused == 0);
+	sc.sc_ldn[0].ldn_reserved = false;
+	mutex_exit(&sc.sc_lock);
+	printf("[PASS] T4 (C2b): Late ABORT ack blocks LDN reuse until IMM_OK drains\n");
+
+	/* ---- T5 (C2c): Stray IMM_OK on non-aborting busy LDN ignored ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	hw_push_isr(CORV_ISR_IMM_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_ldn[0].ldn_busy && ccb_maps[0].loaded);
+	assert(g_hw.unload_count == 0 && g_hw.done_count == 0);
+	printf("[PASS] T5 (C2c): Stray IMM_OK on busy SCB LDN ignored; request stays active\n");
+
+	/* ---- T6 (H3): Reset during ASSIGN discards stale allocation via sc_reset_gen ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	/* Start an active request on target 4 (LDN 0) */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(sc.sc_ldn[0].ldn_busy);
+	/* Queue completion of LDN 0 BEFORE the ASSIGN ack for target 5 */
+	g_hw.auto_imm_ack = false;
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	g_reset_hook_sc = &sc;
+	g_hw.on_scsipi_done = trigger_reset_during_done;
+	/* Re-enable auto_imm_ack only for reset's REMOVE_LDNs inside hook */
+	g_hw.auto_imm_ack = true;
+	mutex_enter(&sc.sc_lock);
+	int stale = corv_alloc_ldn(&sc, 0, 5, 0);
+	mutex_exit(&sc.sc_lock);
+	assert(stale == -1);
+	assert(sc.sc_reset_gen == 1 && !sc.sc_hba_busy && !sc.sc_ldn[1].ldn_mapped);
+	printf("[PASS] T6 (H3): Mid-ASSIGN hardware reset discards stale allocation via reset_gen\n");
+
+	/* ---- T7 (Review #3 & #4): CHECK CONDITION -> XS_BUSY & oversized CDB rejected ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	struct scsipi_xfer xs16 = xs;
+	xs16.cmdlen = 16; /* READ(16) */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs16);
+	assert(xs16.error == XS_DRIVER_STUFFUP && g_hw.assign_set_count == 0);
+
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_dev_status = SCSI_CHECK;
+	pool.tsb[0].tsb_residual = 128;
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.status == SCSI_CHECK && xs.error == XS_BUSY && xs.resid == 128);
+	printf("[PASS] T7: Oversized 16B CDB rejected; SCSI_CHECK -> XS_BUSY (resid=128)\n");
+
+	/* ---- T8 (Review #5 & #7): Stale callout drain + short-transfer residual ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	g_hw.force_callout_expired = true;
+	pool.tsb[0].tsb_residual = 256;
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.error == XS_NOERROR && xs.resid == 256);
+	assert(sc.sc_ldn[0].ldn_draining);
+	/* LDN 0 must NOT be reusable while stale callout hasn't entered yet */
+	mutex_enter(&sc.sc_lock);
+	assert(corv_alloc_ldn(&sc, 0, 4, 0) == -1);
+	mutex_exit(&sc.sc_lock);
+	/* Stale corv_timeout runs and clears ldn_draining cleanly */
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(!sc.sc_ldn[0].ldn_draining);
+	printf("[PASS] T8: Production callout drain blocks reuse & short-xfer resid=256 preserved\n");
+
+	/* ---- T9: Production 18-device LRU eviction across 15 LDNs ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	mutex_enter(&sc.sc_lock);
+	for (int d = 0; d < 18; d++) {
+		int t = (d % 6);
+		int l = (d / 6);
+		int ldn = corv_alloc_ldn(&sc, 0, t, l);
+		assert(ldn >= 0 && ldn < CORV_LDN_MAX);
+		sc.sc_ldn[ldn].ldn_reserved = false;
+	}
+	mutex_exit(&sc.sc_lock);
+	assert(g_hw.assign_set_count == 18 && g_hw.assign_remove_count == 3);
+	printf("[PASS] T9: Production corv_alloc_ldn() 18-device LRU eviction (18 SET, 3 REMOVE)\n");
+
+	printf("ALL 9 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	return 0;
+}

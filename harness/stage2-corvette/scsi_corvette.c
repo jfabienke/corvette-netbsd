@@ -208,6 +208,23 @@ corv_exec_get_pos_info(corvette_t *c, const corv_scb_t *scb)
     corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_SCB_COMPLETE);
 }
 
+static uint32_t
+corv_calc_payload_len(const corv_scb_t *scb)
+{
+    if (!(scb->enable & ENABLE_PT))
+        return scb->buf_len;
+
+    uint32_t n_sge = scb->buf_len / (uint32_t)sizeof(corv_sge_t);
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < n_sge; i++) {
+        corv_sge_t sge;
+        dma_bm_read(scb->buf_addr + i * (uint32_t)sizeof(sge),
+                    (uint8_t *)&sge, sizeof(sge), 4);
+        total += sge.len;
+    }
+    return total;
+}
+
 static void
 corv_complete_ldn(corvette_t *c, int ldn)
 {
@@ -220,9 +237,11 @@ corv_complete_ldn(corvette_t *c, int ldn)
     if (c->active_count > 0)
         c->active_count--;
 
+    uint32_t requested = corv_calc_payload_len(scb);
+
     if (c->fault_busy) {
         tsb.dev_status = 0x08; /* SCSI_BUSY */
-        tsb.residual_byte_count = scb->buf_len;
+        tsb.residual_byte_count = requested;
         if (scb->tsb_addr)
             dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
         corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
@@ -230,7 +249,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
     }
     if (c->fault_check_cond) {
         tsb.dev_status = 0x02; /* SCSI_CHECK */
-        tsb.residual_byte_count = scb->buf_len;
+        tsb.residual_byte_count = requested;
         if (scb->tsb_addr)
             dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
         corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
@@ -240,7 +259,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
     scsi_device_t *dev = &scsi_devices[c->bus][c->ldn[ldn].target];
     if (!scsi_device_present(dev)) {
         tsb.cmd_error = 0x10;
-        tsb.residual_byte_count = scb->buf_len;
+        tsb.residual_byte_count = requested;
         if (scb->tsb_addr)
             dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
         corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
@@ -252,14 +271,35 @@ corv_complete_ldn(corvette_t *c, int ldn)
     memcpy(cdb, scb->u2.cdb, sizeof(cdb));
     cdb[1] = (uint8_t)((cdb[1] & 0x1f) | ((c->ldn[ldn].lun & 7) << 5));
 
+    /*
+     * Initialize dev->buffer_length before phase0 (matching upstream
+     * scsi_spock.c) so previous commands' lengths never truncate subsequent
+     * transfers.
+     */
+    dev->buffer_length = (scb->enable & 0x0400) ? -1 : (int32_t)requested;
+    scsi_device_identify(dev, cdb[1] >> 5);
     scsi_device_command_phase0(dev, cdb);
 
-    uint32_t requested = 0;
     uint32_t transferred = 0;
 
     if (dev->phase == SCSI_PHASE_DATA_IN || dev->phase == SCSI_PHASE_DATA_OUT) {
         uint32_t dev_avail = (dev->buffer_length > 0) ?
                              (uint32_t)dev->buffer_length : 0;
+
+        /*
+         * Guard against committing a truncated DATA OUT write: if the host
+         * supplied fewer bytes than the device expects, fail without calling
+         * scsi_device_command_phase1().
+         */
+        if (dev->phase == SCSI_PHASE_DATA_OUT && requested < dev_avail) {
+            tsb.cmd_error = 0x22; /* data underrun / short write */
+            tsb.residual_byte_count = requested;
+            tsb.last_scb_addr = scb_addr;
+            if (scb->tsb_addr)
+                dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+            corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
+            return;
+        }
 
         if (scb->enable & ENABLE_PT) {
             uint32_t n_sge = scb->buf_len / (uint32_t)sizeof(corv_sge_t);
@@ -268,7 +308,6 @@ corv_complete_ldn(corvette_t *c, int ldn)
                 corv_sge_t sge;
                 dma_bm_read(scb->buf_addr + i * (uint32_t)sizeof(sge),
                             (uint8_t *)&sge, sizeof(sge), 4);
-                requested += sge.len;
                 if (off < dev_avail) {
                     uint32_t chunk = sge.len;
                     if (chunk > dev_avail - off)
@@ -284,7 +323,6 @@ corv_complete_ldn(corvette_t *c, int ldn)
             }
             transferred = off;
         } else {
-            requested = scb->buf_len;
             uint32_t chunk = (requested < dev_avail) ? requested : dev_avail;
             if (chunk > 0) {
                 if (dev->phase == SCSI_PHASE_DATA_IN)

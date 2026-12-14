@@ -9,15 +9,15 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 - **Interrupt-driven + polled I/O**: Shared `IST_LEVEL` MCA interrupts with `BSR_BUSY` synchronization and `IM_EOI` (`0xE0`), plus full `XS_CTL_POLL` polled completion for early boot / crash dumps.
 - **True 32-bit zero-copy bus-master DMA**: Adds `mca32_bus_dma_tag` (zero bounce copies up to 4 GB on 32-bit MCA slots confirmed via `GET_POS_INFO`, with automatic 24-bit fallback on 16-bit slots / Spock) and 32 scatter-gather (`IM_POINTER_TO_LIST`) segments per LDN so even unaligned 64 KB `MAXPHYS` transfers map directly with zero copies.
 - **Full read/write with erratum mitigation**: Full scatter-gather DMA read/write support with automatic serialization of 1-, 2-, and 3-byte writes to prevent the Corvette concurrent short-write hardware erratum (paired with an assertion trap in `scsi_corvette.c`).
-- **Dynamic 15-LDN LRU mapping**: Maps up to 16-target Wide / Dual-Bus (`Separate` vs. `Combined` via `GET_POS_INFO` / extended `POS4B`) × 8 LUNs across the adapter's 15 target LDNs (`0x0–0xE`), issuing `IM_ASSIGN_IMM_CMD` (`0x040E`) with proper `REMOVE_LDN` (bit 23) eviction and Wide `pun[3]` (bit 27) encoding.
-- **Per-CCB timeout & abort recovery**: `callout_t` per-command timers with `IM_ABORT_IMM_CMD` (`0x040F`) recovery and clean DMA/LDN teardown.
+- **Dynamic 15-LDN LRU mapping**: Maps up to 16 Wide targets × 8 LUNs on the verified primary channel (`channel 0`, with channel-1 intentionally deferred until dual-bus addressing is verified on real hardware) across the adapter's 15 target LDNs (`0x0–0xE`), issuing `IM_ASSIGN_IMM_CMD` (`0x040E`) with proper `REMOVE_LDN` (bit 23) eviction, Wide `pun[3]` (bit 27) encoding, and `sc_reset_gen` serialization across lock drops.
+- **Safe timeout, abort & offline recovery**: Per-CCB `callout_t` timers with `ldn_draining` race protection, strict `IM_ABORT_IMM_CMD` (`0x040F`) event validation (`ldn_abort_ack_pending` late-ack guard), and `HW_RESET` escalation that takes the adapter offline (`BCR = 0`, DMA retained) if quiescence cannot be confirmed.
 - **Big-endian `rs6000` portability**: Strictly little-endian wire structures (`htole16`/`htole32`/`le16toh`/`le32toh`) across `corv_scb`, `corv_sge`, `corv_tsb`, and `corv_pos_info`, with a dedicated `GENERIC_CORVETTE_RS6000` kernel config.
 
 ## Workspace Layout
 
 - `docs/` — Hardware architecture, SCB/register programming specification, errata, and driver design (`SPEC.md`, `DRIVER_DESIGN.md`).
 - `driver/` — NetBSD `sys/dev/mca/` driver sources (`corvreg.h`, `corv_mca.c`), `corv(4)` manpage, `GENERIC_CORVETTE` / `GENERIC_CORVETTE_RS6000` configs, and `netbsd-mca-tree.patch` (including `mca32_bus_dma_tag`).
-- `harness/` — Stage 1 (`stage1-spock/`), Stage 2 (`stage2-corvette/`), Stage 3 (`stage3-release/`), and host-side protocol tests (`unit-test/test_corv_protocol.c`).
+- `harness/` — Stage 1 (`stage1-spock/`), Stage 2 (`stage2-corvette/`), Stage 3 (`stage3-release/`), and self-contained host regression tests (`unit-test/run-tests.sh` covering protocol, real `corv_mca.c`, and real `scsi_corvette.c`).
 - `refs/` — Upstream reference clones/snapshots (ignored by git):
   - `refs/netbsd-src/` — NetBSD-current source tree (`NetBSD/src`)
   - `refs/86Box/` — 86Box emulator source (`86Box/86Box`)
@@ -25,24 +25,32 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 
 ## Verification & Console Outputs
 
-### 1. Corvette Wire-Protocol & Erratum Test Suite (`harness/unit-test/test_corv_protocol.c`)
+### 1. Self-Contained Host Regression Suites (`./harness/unit-test/run-tests.sh`)
+
+Compiles and executes both the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror -O2` (zero external `refs/` required):
 
 ```text
-$ gcc -Wall -Wextra -Werror -O2 harness/unit-test/test_corv_protocol.c -o build/test_corv_protocol && ./build/test_corv_protocol
-[PASS]  1. Wire-format struct sizes (SGE=8, SCB=36, TSB=26, POS=26)
-[PASS]  2. Hardware reset & post-reset 0x0F interrupt drain
-[PASS]  3. GET_POS_INFO (id=0x8efc, pos4b=0x08, puns=16, bus=1)
-[PASS]  4. Wide ASSIGN (targets 0..15, bit 27 pun[3], bit 23 clean)
-[PASS]  5. Self-ID (target 7) & oversized CDB (16B READ(16)) rejected
-[PASS]  6. Full 65,536-byte unaligned 17-seg zero-copy S/G DMA
-[PASS]  7. Short-transfer residual preserved (resid=4096 bytes)
-[PASS]  8. 18-device dynamic LRU eviction across 15 LDNs (REMOVE->SET)
-[PASS]  9. Async 1/2/3-byte concurrent write erratum trap & serialization
-[PASS] 10. Timeout ABORT ack & HW_RESET DMA-quiesce escalation
-[PASS] 11. Stale callout drain lock prevents reused-CCB abort race
-[PASS] 12. SCSI_CHECK (0x02) maps to XS_BUSY for NetBSD REQUEST SENSE
+$ ./harness/unit-test/run-tests.sh
+==> [1/3] Wire-protocol & erratum suite (test_corv_protocol.c)
 ALL 12 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
-scsi_corvette.c syntax check PASSED
+==> [2/3] Production NetBSD driver regression suite (driver/corv_mca.c)
+[PASS] T1 (C1): Failed HW reset takes adapter offline, retains DMA, bcr=0
+[PASS] T2 (C1b): Post-reset REMOVE_LDN failure takes adapter offline (bcr=0)
+[PASS] T3 (C2a): CMD_ERR during abort escalates to reset without premature unload
+[PASS] T4 (C2b): Late ABORT ack blocks LDN reuse until IMM_OK drains
+[PASS] T5 (C2c): Stray IMM_OK on busy SCB LDN ignored; request stays active
+[PASS] T6 (H3): Mid-ASSIGN hardware reset discards stale allocation via reset_gen
+[PASS] T7: Oversized 16B CDB rejected; SCSI_CHECK -> XS_BUSY (resid=128)
+[PASS] T8: Production callout drain blocks reuse & short-xfer resid=256 preserved
+[PASS] T9: Production corv_alloc_ldn() 18-device LRU eviction (18 SET, 3 REMOVE)
+ALL 9 PRODUCTION DRIVER REGRESSION TESTS PASSED.
+==> [3/3] Production 86Box emulator regression suite (scsi_corvette.c)
+[PASS] E1 (H1a): READ CAPACITY (8B) -> READ(10) (512B) transfers full 512B (resid=0)
+[PASS] E2 (H2): 64 KB S/G BUSY reports payload residual=65536 (not 136)
+[PASS] E3 (H1b): Short DATA OUT (256B < 512B) rejected without phase1 commit
+[PASS] E4 (C2): Production emulator sequences pending 0x10 then delayed 0xA0
+ALL 4 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
+==> ALL HOST TEST SUITES PASSED.
 ```
 
 ### 2. NetBSD-current (`i386`) Kernel Compilation & Linked Symbols (`GENERIC_CORVETTE`)
