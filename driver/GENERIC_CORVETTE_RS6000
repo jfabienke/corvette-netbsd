@@ -1,0 +1,14 @@
+# $NetBSD$
+#
+# GENERIC_CORVETTE_RS6000 -- NetBSD/rs6000 (big-endian PowerPC MCA) kernel
+# for IBM RS/6000 7012-380/390/39H/397/3AT/3BT/3CT Corvette (0x8EFC) testing.
+
+include "arch/rs6000/conf/GENERIC"
+
+options 	MCAVERBOSE
+options 	SCSIDEBUG
+options 	DDB
+options 	DDB_ONPANIC=1
+
+corv*		at mca? slot ?
+scsibus*	at corv?

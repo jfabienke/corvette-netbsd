@@ -1,0 +1,76 @@
+.\"	$NetBSD$
+.\"
+.\" Copyright (c) 2026 The NetBSD Foundation, Inc.
+.\" All rights reserved.
+.\"
+.Dd December 14, 2026
+.Dt CORV 4
+.Os
+.Sh NAME
+.Nm corv
+.Nd IBM PS/2 SCSI-2 Fast/Wide Adapter/A (Corvette) MCA SCSI host adapter
+.Sh SYNOPSIS
+.Cd "corv* at mca? slot ?"
+.Cd "scsibus* at corv?"
+.Sh DESCRIPTION
+The
+.Nm
+driver provides support for the IBM PS/2 SCSI-2 Fast/Wide Adapter/A
+.Pq codenamed Dq Corvette , MCA ID Li 0x8EFC ,
+the IBM SCSI-2 Differential Fast/Wide Adapter/A
+.Pq Dq Corvette Turbo ,
+and integrated planar implementations on PS/2 Model 9585-K/N and RS/6000
+7012 systems.
+For Stage 1 emulation bring-up, it also matches the IBM PS/2 SCSI Adapter
+w/cache
+.Pq Dq Spock , Li 0x8EFF
+and IBM PS/2 SCSI Adapter
+.Pq Li 0x8EFE .
+.Pp
+Key hardware and driver features include:
+.Bl -bullet -compact
+.It
+32-bit MCA bus-master DMA with endian-safe little-endian SCB/TSB/SGE
+structures for both
+.Tn i386
+and big-endian
+.Tn rs6000
+hosts.
+.It
+Dynamic 15-entry Logical Device Number (LDN) LRU cache mapping up to 30
+Wide/Dual-Bus targets across LDNs
+.Li 0x0\(en0xE
+via
+.Dv IM_ASSIGN_IMM_CMD
+.Pq Li 0x040E .
+.It
+Automatic detection of Separate (dual-channel) vs. Combined bus mode from
+extended POS and
+.Dv IM_GET_POS_INFO
+.Pq Li 0x1C0A .
+.It
+Serialization of 1-, 2-, and 3-byte write transfers to mitigate the
+Corvette concurrent short-write hardware erratum.
+.It
+Per-command callout timeout recovery via
+.Dv IM_ABORT_IMM_CMD
+.Pq Li 0x040F .
+.El
+.Sh DIAGNOSTICS
+When compiled with
+.Cd options SCSIDEBUG ,
+the driver logs the raw
+.Dv GET_POS_INFO
+adapter summary during attachment and full Termination Status Block (TSB)
+fields on any SCSI command failure.
+.Sh SEE ALSO
+.Xr aha 4 ,
+.Xr esp 4 ,
+.Xr intro 4 ,
+.Xr mca 4 ,
+.Xr scsi 4
+.Sh HISTORY
+The
+.Nm
+driver was developed for
+.Nx 11.0 .

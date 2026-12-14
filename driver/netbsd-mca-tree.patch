@@ -1,0 +1,32 @@
+diff --git a/sys/dev/mca/files.mca b/sys/dev/mca/files.mca
+index 15ccea33d..37e8f9788 100644
+--- a/sys/dev/mca/files.mca
++++ b/sys/dev/mca/files.mca
+@@ -63,3 +63,9 @@ file	dev/mca/esp_mca.c		esp_mca
+ device	tra:  ether, ifnet, arp, mb86950
+ attach	tra at mca with tra_mca
+ file	dev/mca/if_tra_mca.c		tra_mca
++
++# IBM PS/2 SCSI-2 Fast/Wide ("Corvette") & Spock MCA SCSI
++device	corv: scsi
++attach	corv at mca with corv_mca
++file	dev/mca/corv_mca.c		corv_mca
++
+diff --git a/sys/dev/mca/mcadevs b/sys/dev/mca/mcadevs
+index 6bd4561f2..d1cf9c723 100644
+--- a/sys/dev/mca/mcadevs
++++ b/sys/dev/mca/mcadevs
+@@ -337,10 +337,10 @@ product 0x80F6 "RasterOps ColorBoard 1024MC"				[6]
+ product 0x812E "NCR 3350/3355 HPG Video Adapter (w/o ROM)"		[6]
+ product 0x8202 "Ahead VGA Enhancer-Z Rev. A"				[6]
+ product 0x8EF8 "IBM Expansion Unit SCSI Adapter"			[2]
+-product 0x8EFC "IBM Fast SCSI-2 Adapter"				[2]
++product 0x8EFC IBM_SCSI2_FW "IBM PS/2 SCSI-2 Fast/Wide Adapter/A (Corvette)" [2]
+ product 0x8EFD "IBM 7568 SCSI Adapter w/cache"				[2]
+-product 0x8EFE "IBM SCSI Adapter"					[3]
+-product 0x8EFF "IBM SCSI Adapter w/cache"				[3]
++product 0x8EFE IBM_SCSI "IBM SCSI Adapter"				[3]
++product 0x8EFF IBM_SCSI_CACHE "IBM SCSI Adapter w/cache (Spock)"	[3]
+ product 0x8F62 "IBM 10/100 Mbps Ethernet MC Adapter"	[12]
+ product 0x8F98 IBM_ETH_RAINBOW "IBM 10 Mbps Integrated Ethernet (Rainbow)" [12]
+ product 0x8FA0 "IBM LANStreamer MC 32 Adapter"				[6]
