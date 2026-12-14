@@ -1,0 +1,31 @@
+diff --git a/src/scsi/CMakeLists.txt b/src/scsi/CMakeLists.txt
+index 86870c9..426c19e 100644
+--- a/src/scsi/CMakeLists.txt
++++ b/src/scsi/CMakeLists.txt
+@@ -37,5 +37,6 @@ add_library(scsi OBJECT
+     scsi_pc9801_55.c
+     scsi_ql1xxx.c
+     scsi_spock.c
++    scsi_corvette.c
+     scsi_t128.c
+ )
+diff --git a/src/scsi/scsi.c b/src/scsi/scsi.c
+index d24f968..1202cdf 100644
+--- a/src/scsi/scsi.c
++++ b/src/scsi/scsi.c
+@@ -47,6 +47,7 @@
+ #include <86box/scsi_pcscsi.h>
+ #include <86box/scsi_qlogic.h>
+ #include <86box/scsi_spock.h>
++#include <86box/scsi_corvette.h>
+ #include <86box/scsi_pc98.h>
+ #include <86box/mem.h>
+ #include <86box/usb.h>
+@@ -102,6 +103,7 @@ static SCSI_CARD scsi_cards[] = {
+     { &aha1640_device,           },
+     { &buslogic_640a_device,     },
+     { &spock_device,             },
++    { &corvette_device,          },
+     { &tribble_device,           },
+     { &ncr53c90a_mca_device,     },
+     { &scsi_rt1000mc_device,     },

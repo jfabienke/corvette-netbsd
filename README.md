@@ -31,9 +31,9 @@ Compiles and executes the wire-protocol suite and the **actual production** `dri
 
 ```text
 $ ./harness/unit-test/run-tests.sh
-==> [1/3] Wire-protocol & erratum suite (test_corv_protocol.c) [CC=cc]
+==> [1/4] Wire-protocol & erratum suite (test_corv_protocol.c) [CC=cc]
 ALL 12 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
-==> [2/3] Production NetBSD driver regression suite (driver/corv_mca.c) [CC=cc]
+==> [2/4] Production NetBSD driver regression suite (driver/corv_mca.c) [CC=cc]
 [PASS] T1 (C1): Failed HW reset takes adapter offline, retains DMA, bcr=0
 [PASS] T2 (C1b): Post-reset REMOVE_LDN failure takes adapter offline (bcr=0)
 [PASS] T3 (C2a): CMD_ERR during abort escalates to reset without premature unload
@@ -53,7 +53,7 @@ ALL 12 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
 [PASS] T16: Draining timeout callout with early IMM_OK leaves no spurious reset or timer
 [PASS] T17: Draining timeout callout with missing ACK arms bounded timer and escalates
 ALL 18 PRODUCTION DRIVER REGRESSION TESTS PASSED.
-==> [3/3] Production 86Box emulator regression suite (scsi_corvette.c) [CC=cc]
+==> [3/4] Production 86Box emulator regression suite (scsi_corvette.c) [CC=cc]
 [PASS] E1 (H1a): READ CAPACITY (8B) -> READ(10) (512B) transfers full 512B (resid=0)
 [PASS] E2 (H2): 64 KB S/G BUSY reports payload residual=65536 (not 136)
 [PASS] E3 (H1b): Short DATA OUT (256B < 512B) rejected without phase1 commit
@@ -64,7 +64,17 @@ ALL 18 PRODUCTION DRIVER REGRESSION TESTS PASSED.
 [PASS] E8 (R8a): SET_LDN against active write rejected; original target 4 preserved
 [PASS] E9 (R8b): REMOVE_LDN against active cmd rejected; succeeds after completion
 ALL 9 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
-==> ALL HOST TEST SUITES PASSED.
+==> [4/4] Combined production driver <-> emulator integration suite [CC=cc]
+[PASS] I1: Full corv_mca_attach() on live scsi_corvette.c (id=7, 16 targets, irq=14, 32-bit)
+[PASS] I2: Polled READ CAPACITY(10) via dynamic ASSIGN (256 sectors x 512B)
+[PASS] I3: Interrupt-driven 4 KB WRITE(10) + READ(10) round-trip verified
+[PASS] I4: Wide target 11 (pun[3]=1) + LUN 3 WRITE/READ round-trip verified
+[PASS] I5: Full 65,536-byte 17-segment S/G zero-copy DMA WRITE+READ verified
+[PASS] I6: Live emulator CHECK CONDITION -> driver XS_BUSY + SCSI_CHECK (resid=512)
+[PASS] I7: Concurrent 2-byte write serialized by driver; zero erratum traps
+[PASS] I8: Live timeout -> ABORT -> IMM_OK recovery leaves adapter healthy
+ALL 8 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
+==> ALL 4 HOST TEST SUITES PASSED.
 ```
 
 ### 2. NetBSD-current (`i386`) Kernel Compilation & Linked Symbols (`GENERIC_CORVETTE`)

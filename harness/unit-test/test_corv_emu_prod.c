@@ -54,8 +54,23 @@ static int g_phase1_calls;
 static int g_irq_level;
 
 static void pclog(const char *fmt, ...) { (void)fmt; }
-static void picintlevel(uint16_t num, int *state) { (void)num; (void)state; g_irq_level = 1; }
-static void picintclevel(uint16_t num, int *state) { (void)num; (void)state; g_irq_level = 0; }
+static void picintlevel(uint16_t num, uint8_t *state) {
+	(void)num;
+	assert(state != NULL);
+	if (*state == 0) {
+		*state = 1;
+		g_irq_level++;
+	}
+}
+static void picintclevel(uint16_t num, uint8_t *state) {
+	(void)num;
+	assert(state != NULL);
+	if (*state != 0) {
+		*state = 0;
+		if (g_irq_level > 0)
+			g_irq_level--;
+	}
+}
 static void io_sethandler(uint16_t b, int s, void *rb, void *rw, void *rl,
     void *wb, void *ww, void *wl, void *p) {
 	(void)b; (void)s; (void)rb; (void)rw; (void)rl; (void)wb; (void)ww; (void)wl; (void)p;

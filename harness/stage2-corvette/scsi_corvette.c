@@ -28,7 +28,7 @@
 #include <86box/device.h>
 #include <86box/scsi.h>
 #include <86box/scsi_device.h>
-#include "scsi_corvette.h"
+#include <86box/scsi_corvette.h>
 
 #define CORV_LDN_MAX            15
 #define CORV_LDN_HBA            0x0f
@@ -149,6 +149,7 @@ typedef struct {
     uint8_t    basic_ctrl;
     uint8_t    status;
     uint8_t    irq_status;
+    uint8_t    irq_state;
     uint32_t   cir;
 
     corv_ldn_state_t ldn[CORV_LDN_MAX + 1];
@@ -176,7 +177,7 @@ corv_rethink_irqs(corvette_t *c)
             c->ldn[i].irq_req = IRQ_TYPE_NONE;
             c->status |= STATUS_IRQ;
             if (c->basic_ctrl & CTRL_IRQ_ENA)
-                picintlevel(1 << c->irq, NULL);
+                picintlevel(1 << c->irq, &c->irq_state);
             return;
         }
     }
@@ -493,7 +494,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
             int ldn = val & 0x0f;
             if (req == ATTN_EOI) {
                 c->status &= ~STATUS_IRQ;
-                picintclevel(1 << c->irq, NULL);
+                picintclevel(1 << c->irq, &c->irq_state);
                 corv_rethink_irqs(c);
             } else if (req == ATTN_IMM_CMD) {
                 uint16_t cmd = (uint16_t)(c->cir & 0xffff);
@@ -548,7 +549,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                 }
                 c->status = STATUS_BUSY;
                 c->irq_status = 0;
-                picintclevel(1 << c->irq, NULL);
+                picintclevel(1 << c->irq, &c->irq_state);
             } else if (prev & CTRL_RESET) {
                 memset(c->ldn, 0, sizeof(c->ldn));
                 for (int i = 0; i < 7; i++) {
@@ -559,7 +560,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                 c->status = STATUS_CMD_EMPTY | STATUS_IRQ;
                 c->irq_status = CORV_LDN_HBA;
                 if ((c->basic_ctrl & CTRL_IRQ_ENA) && (c->pos_regs[2] & 0x01))
-                    picintlevel(1 << c->irq, NULL);
+                    picintlevel(1 << c->irq, &c->irq_state);
             } else {
                 if (!(val & CTRL_DMA_ENA))
                     timer_disable(&c->callback_timer);
@@ -568,10 +569,10 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                     timer_set_delay_u64(&c->callback_timer, 50 * TIMER_USEC);
 
                 if (!(val & CTRL_IRQ_ENA))
-                    picintclevel(1 << c->irq, NULL);
+                    picintclevel(1 << c->irq, &c->irq_state);
                 else if (!(prev & CTRL_IRQ_ENA) && (c->status & STATUS_IRQ) &&
                          (c->pos_regs[2] & 0x01))
-                    picintlevel(1 << c->irq, NULL);
+                    picintlevel(1 << c->irq, &c->irq_state);
             }
             break;
         }
@@ -672,7 +673,7 @@ corv_mca_write(const uint16_t port, const uint8_t val, void *priv)
         }
         c->status &= ~STATUS_IRQ;
         c->irq_status = 0;
-        picintclevel(1 << c->irq, NULL);
+        picintclevel(1 << c->irq, &c->irq_state);
     }
 }
 
@@ -688,8 +689,10 @@ corv_reset(void *priv)
 {
     corvette_t *c = (corvette_t *)priv;
     timer_disable(&c->callback_timer);
+    picintclevel(1 << c->irq, &c->irq_state);
     c->status = STATUS_CMD_EMPTY;
     c->irq_status = 0;
+    c->irq_state = 0;
     c->basic_ctrl = 0;
     c->active_count = 0;
     memset(c->ldn, 0, sizeof(c->ldn));

@@ -1,0 +1,582 @@
+/*
+ * Combined Integration Suite (Driver TU):
+ * Connects the REAL production driver/corv_mca.c directly to the REAL
+ * production harness/stage2-corvette/scsi_corvette.c (via test_corv_integration_emu.c)
+ * over shared simulated DMA RAM, MCA POS registers, I/O ports, timers, and
+ * strict non-NULL level-triggered PIC IRQ accounting.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Bridge API implemented by test_corv_integration_emu.c ---- */
+extern uint8_t *emu_ram_base(void);
+extern size_t emu_ram_size(void);
+extern void emu_init(void);
+extern void emu_close(void);
+extern uint8_t emu_io_read1(uint16_t reg);
+extern void emu_io_write1(uint16_t reg, uint8_t val);
+extern void emu_io_write4(uint16_t reg, uint32_t val);
+extern uint8_t emu_mca_read(uint16_t reg);
+extern void emu_mca_write(uint16_t reg, uint8_t val);
+extern int emu_timer_pending(void);
+extern void emu_step_timer(void);
+extern int emu_irq_asserted(void);
+extern void emu_set_fault_check_cond(int en);
+extern uint8_t emu_disk11_last_lun(void);
+extern int emu_disk11_mode_select_writes(void);
+
+/* ---- Minimal NetBSD kernel shims backed by shared guest DMA RAM ---- */
+#ifndef __packed
+#define __packed __attribute__((__packed__))
+#endif
+#define __KERNEL_RCSID(n, s)
+#define KASSERT(x) assert(x)
+#define CFATTACH_DECL_NEW(name, sz, m, a, d, act) \
+	static int (*const _cf_match_##name)(device_t, cfdata_t, void *) = (m); \
+	static void (*const _cf_attach_##name)(device_t, device_t, void *) = (a)
+#define CFARGS_NONE 0
+#define PAGE_SIZE 4096
+#define IPL_BIO 5
+#define MUTEX_DEFAULT 0
+#define CALLOUT_MPSAFE 1
+#define BUS_DMA_NOWAIT 0x01
+#define BUS_DMA_WAITOK 0x00
+#define BUS_DMA_ALLOCNOW 0x02
+#define BUS_DMA_COHERENT 0x04
+#define BUS_DMASYNC_PREREAD 0x01
+#define BUS_DMASYNC_POSTREAD 0x02
+#define BUS_DMASYNC_PREWRITE 0x04
+#define BUS_DMASYNC_POSTWRITE 0x08
+
+#ifndef htole16
+#define htole16(x) ((uint16_t)(x))
+#endif
+#ifndef htole32
+#define htole32(x) ((uint32_t)(x))
+#endif
+#ifndef le16toh
+#define le16toh(x) ((uint16_t)(x))
+#endif
+#ifndef le32toh
+#define le32toh(x) ((uint32_t)(x))
+#endif
+
+static inline unsigned int uimax(unsigned int a, unsigned int b) { return a > b ? a : b; }
+static inline int mstohz(int ms) { return ms; }
+
+typedef void *device_t;
+typedef void *cfdata_t;
+typedef int bus_space_tag_t;
+typedef int bus_space_handle_t;
+typedef uintptr_t bus_addr_t;
+typedef size_t bus_size_t;
+typedef void *mca_chipset_tag_t;
+typedef struct { int locked; } kmutex_t;
+typedef struct { bool pending; void (*fn)(void *); void *arg; } callout_t;
+
+struct x86_bus_dma_tag { int is32; };
+typedef struct x86_bus_dma_tag *bus_dma_tag_t;
+static struct x86_bus_dma_tag g_default_dmat = { .is32 = 0 };
+static struct x86_bus_dma_tag mca32_bus_dma_tag __attribute__((unused)) = { .is32 = 1 };
+
+typedef struct { bus_addr_t ds_addr; bus_size_t ds_len; } bus_dma_segment_t;
+struct stub_dmamap {
+	int dm_nsegs;
+	bus_size_t dm_mapsize;
+	bus_dma_segment_t dm_segs[32];
+	bool loaded;
+};
+typedef struct stub_dmamap *bus_dmamap_t;
+
+struct buf { size_t b_bcount; };
+static void minphys(struct buf *bp) { (void)bp; }
+
+#define MCA_PRODUCT_IBM_SCSI2_FW	0x8efc
+#define MCA_PRODUCT_IBM_SCSI_CACHE	0x8eff
+#define MCA_PRODUCT_IBM_SCSI		0x8efe
+
+struct mca_attach_args {
+	bus_space_tag_t ma_iot;
+	bus_dma_tag_t ma_dmat;
+	mca_chipset_tag_t ma_mc;
+	int ma_slot;
+	int ma_pos[8];
+	int ma_id;
+};
+
+#define SCSI_OK		0x00
+#define SCSI_CHECK	0x02
+#define SCSI_BUSY	0x08
+#define SCSI_QUEUE_FULL	0x28
+
+#define XS_NOERROR		0
+#define XS_BUSY			2
+#define XS_SELTIMEOUT		3
+#define XS_TIMEOUT		4
+#define XS_RESET		5
+#define XS_DRIVER_STUFFUP	6
+#define XS_RESOURCE_SHORTAGE	7
+
+#define XS_CTL_NOSLEEP		0x0001
+#define XS_CTL_POLL		0x0002
+#define XS_CTL_DATA_IN		0x0010
+#define XS_CTL_DATA_OUT		0x0020
+
+typedef enum {
+	ADAPTER_REQ_RUN_XFER,
+	ADAPTER_REQ_GROW_RESOURCES,
+	ADAPTER_REQ_SET_XFER_MODE
+} scsipi_adapter_req_t;
+
+struct scsipi_channel;
+struct scsipi_adapter {
+	device_t adapt_dev;
+	int adapt_nchannels;
+	int adapt_openings;
+	int adapt_max_periph;
+	void (*adapt_request)(struct scsipi_channel *, scsipi_adapter_req_t, void *);
+	void (*adapt_minphys)(struct buf *);
+};
+struct scsipi_bustype { int dummy; };
+static struct scsipi_bustype scsi_bustype;
+struct scsipi_channel {
+	struct scsipi_adapter *chan_adapter;
+	struct scsipi_bustype *chan_bustype;
+	int chan_channel;
+	int chan_ntargets;
+	int chan_nluns;
+	int chan_id;
+};
+struct scsipi_periph {
+	int periph_target;
+	int periph_lun;
+};
+struct scsipi_xfer {
+	struct scsipi_periph *xs_periph;
+	int xs_control;
+	uint8_t cmd[16];
+	int cmdlen;
+	void *data;
+	int datalen;
+	int resid;
+	int error;
+	uint8_t status;
+	int timeout;
+};
+
+static void *g_dev_priv;
+static int g_done_count;
+static bool g_step_timer_on_delay;
+static bool g_force_17seg_sg;
+static size_t g_pool_ram_cursor;
+
+static void *device_private(device_t d) { (void)d; return g_dev_priv; }
+static const char *device_xname(device_t d) { (void)d; return "corv0"; }
+static void __attribute__((noreturn)) panic(const char *fmt, ...) {
+	(void)fmt;
+	abort();
+}
+static int mca_conf_read(mca_chipset_tag_t mc, int slot, int reg) {
+	(void)mc; (void)slot;
+	return (int)emu_mca_read((uint16_t)reg);
+}
+static void mca_conf_write(mca_chipset_tag_t mc, int slot, int reg, int data) {
+	(void)mc; (void)slot;
+	emu_mca_write((uint16_t)reg, (uint8_t)(data & 0xff));
+}
+static void mutex_init(kmutex_t *m, int t, int ipl) { (void)t; (void)ipl; m->locked = 0; }
+static void mutex_destroy(kmutex_t *m) { (void)m; }
+static void mutex_enter(kmutex_t *m) { m->locked++; }
+static void mutex_exit(kmutex_t *m) { m->locked--; }
+static void callout_init(callout_t *c, unsigned f) { (void)f; memset(c, 0, sizeof(*c)); }
+static void callout_destroy(callout_t *c) { (void)c; }
+static void callout_reset(callout_t *c, int t, void (*fn)(void *), void *a) {
+	(void)t; c->pending = true; c->fn = fn; c->arg = a;
+}
+static bool callout_stop(callout_t *c) { c->pending = false; return false; }
+static void delay(int us) {
+	(void)us;
+	if (g_step_timer_on_delay && emu_timer_pending())
+		emu_step_timer();
+}
+static void aprint_normal(const char *fmt, ...) { (void)fmt; }
+static void aprint_normal_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
+static void aprint_verbose_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
+static void aprint_error_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
+static int scsiprint(void *a, const char *p) { (void)a; (void)p; return 0; }
+static void config_found(device_t d, void *a, int (*p)(void *, const char *), int f) {
+	(void)d; (void)a; (void)p; (void)f;
+}
+static int bus_space_map(bus_space_tag_t t, bus_addr_t a, bus_size_t s, int f, bus_space_handle_t *h) {
+	(void)t; (void)a; (void)s; (void)f; *h = 1; return 0;
+}
+static void bus_space_unmap(bus_space_tag_t t, bus_space_handle_t h, bus_size_t s) {
+	(void)t; (void)h; (void)s;
+}
+static void *mca_intr_establish(mca_chipset_tag_t mc, int irq, int ipl, int (*fn)(void *), void *arg) {
+	(void)mc; (void)irq; (void)ipl; (void)fn; (void)arg; return (void *)1;
+}
+
+static uint8_t bus_space_read_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg) {
+	(void)t; (void)h;
+	return emu_io_read1((uint16_t)reg);
+}
+static void bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8_t val) {
+	(void)t; (void)h;
+	emu_io_write1((uint16_t)reg, val);
+}
+static void bus_space_write_4(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint32_t val) {
+	(void)t; (void)h;
+	emu_io_write4((uint16_t)reg, val);
+}
+
+/* Allocate DMA control pool inside shared guest physical RAM (32-bit offsets) */
+static int bus_dmamem_alloc(bus_dma_tag_t t, bus_size_t sz, bus_size_t al,
+    bus_size_t b, bus_dma_segment_t *s, int ns, int *rs, int fl) {
+	(void)t; (void)b; (void)ns; (void)fl;
+	if (al < 16)
+		al = 16;
+	size_t off = (g_pool_ram_cursor + al - 1) & ~(al - 1);
+	assert(off + sz <= emu_ram_size());
+	g_pool_ram_cursor = off + sz;
+	s[0].ds_addr = (bus_addr_t)off;
+	s[0].ds_len = sz;
+	*rs = 1;
+	return 0;
+}
+static void bus_dmamem_free(bus_dma_tag_t t, bus_dma_segment_t *s, int ns) {
+	(void)t; (void)s; (void)ns;
+}
+static int bus_dmamem_map(bus_dma_tag_t t, bus_dma_segment_t *s, int ns,
+    bus_size_t sz, void **kvap, int fl) {
+	(void)t; (void)ns; (void)sz; (void)fl;
+	*kvap = emu_ram_base() + s[0].ds_addr;
+	return 0;
+}
+static void bus_dmamem_unmap(bus_dma_tag_t t, void *kva, bus_size_t sz) {
+	(void)t; (void)kva; (void)sz;
+}
+static int bus_dmamap_create(bus_dma_tag_t t, bus_size_t sz, int ns,
+    bus_size_t msz, bus_size_t b, int fl, bus_dmamap_t *mp) {
+	(void)t; (void)sz; (void)ns; (void)msz; (void)b; (void)fl;
+	*mp = calloc(1, sizeof(**mp));
+	return 0;
+}
+static void bus_dmamap_destroy(bus_dma_tag_t t, bus_dmamap_t m) { (void)t; free(m); }
+static int bus_dmamap_load(bus_dma_tag_t t, bus_dmamap_t m, void *buf,
+    bus_size_t sz, void *p, int fl) {
+	(void)t; (void)p; (void)fl;
+	uint8_t *base = emu_ram_base();
+	uint8_t *ptr = (uint8_t *)buf;
+	assert(ptr >= base && (size_t)(ptr - base) + sz <= emu_ram_size());
+	bus_addr_t paddr = (bus_addr_t)(ptr - base);
+
+	if (g_force_17seg_sg && sz == 65536) {
+		/* Unaligned 64 KB buffer split across 17 physical pages: 2K + 15*4K + 2K */
+		m->dm_nsegs = 17;
+		m->dm_mapsize = sz;
+		bus_addr_t cur = paddr;
+		for (int i = 0; i < 17; i++) {
+			bus_size_t len = (i == 0 || i == 16) ? 2048 : 4096;
+			m->dm_segs[i].ds_addr = cur;
+			m->dm_segs[i].ds_len = len;
+			cur += len;
+		}
+	} else {
+		m->dm_nsegs = 1;
+		m->dm_mapsize = sz;
+		m->dm_segs[0].ds_addr = paddr;
+		m->dm_segs[0].ds_len = sz;
+	}
+	m->loaded = true;
+	return 0;
+}
+static void bus_dmamap_sync(bus_dma_tag_t t, bus_dmamap_t m, bus_addr_t o,
+    bus_size_t l, int ops) { (void)t; (void)m; (void)o; (void)l; (void)ops; }
+static void bus_dmamap_unload(bus_dma_tag_t t, bus_dmamap_t m) {
+	(void)t;
+	m->loaded = false;
+}
+static void scsipi_done(struct scsipi_xfer *xs) {
+	(void)xs;
+	g_done_count++;
+}
+
+#define _SYS_CDEFS_H_
+#define _SYS_PARAM_H_
+#define _SYS_SYSTM_H_
+#define _SYS_DEVICE_H_
+#define _SYS_KERNEL_H_
+#define _SYS_BUF_H_
+#define _SYS_BUS_H_
+#define _SYS_CALLOUT_H_
+#define _SYS_ENDIAN_H_
+#define _SYS_INTR_H_
+#define _SYS_MUTEX_H_
+#define _DEV_SCSIPI_SCSI_ALL_H_
+#define _DEV_SCSIPI_SCSIPI_ALL_H_
+#define _DEV_SCSIPI_SCSICONF_H_
+#define _DEV_MCA_MCAREG_H_
+#define _DEV_MCA_MCAVAR_H_
+#define _DEV_MCA_MCADEVS_H_
+
+#include "../../driver/corv_mca.c"
+
+static void
+drive_async_completion(struct corv_softc *sc)
+{
+	emu_step_timer();
+	assert(emu_irq_asserted() > 0);
+	assert(corv_intr(sc) == 1);
+	assert(emu_irq_asserted() == 0);
+}
+
+int
+main(void)
+{
+	struct corv_softc sc;
+	struct mca_attach_args ma;
+	int i;
+
+	(void)_cf_match_corv_mca;
+	(void)_cf_attach_corv_mca;
+
+	emu_init();
+	g_pool_ram_cursor = 0x1000;
+	memset(&sc, 0, sizeof(sc));
+	memset(&ma, 0, sizeof(ma));
+	g_dev_priv = &sc;
+
+	ma.ma_id = MCA_PRODUCT_IBM_SCSI2_FW;
+	ma.ma_slot = 2;
+	ma.ma_dmat = &g_default_dmat;
+	ma.ma_pos[2] = emu_mca_read(2);
+	ma.ma_pos[3] = emu_mca_read(3);
+	ma.ma_pos[4] = emu_mca_read(4);
+	ma.ma_pos[5] = emu_mca_read(5);
+
+	/* ---- I1: Full corv_mca_attach() against live scsi_corvette.c ---- */
+	assert(corv_mca_match(NULL, NULL, &ma) == 1);
+	corv_mca_attach(NULL, (device_t)1, &ma);
+	assert(!sc.sc_offline && sc.sc_is_corvette && sc.sc_is_32bit_slot);
+	assert(sc.sc_adapter_id == 7 && sc.sc_ntargets == 16 && sc.sc_irq == 14);
+	assert(sc.sc_nbus == 1 && emu_irq_asserted() == 0);
+	printf("[PASS] I1: Full corv_mca_attach() on live scsi_corvette.c (id=7, 16 targets, irq=14, 32-bit)\n");
+
+	/* Guest RAM data buffers above control pool */
+	uint8_t *buf_a = emu_ram_base() + 0x20000;
+	uint8_t *buf_b = emu_ram_base() + 0x40000;
+
+	/* ---- I2: Polled READ CAPACITY(10) on target 4, LUN 0 ---- */
+	struct scsipi_periph p4 = { .periph_target = 4, .periph_lun = 0 };
+	struct scsipi_xfer xs;
+	memset(&xs, 0, sizeof(xs));
+	memset(buf_a, 0, 8);
+	xs.xs_periph = &p4;
+	xs.xs_control = XS_CTL_DATA_IN | XS_CTL_POLL;
+	xs.cmdlen = 10;
+	xs.cmd[0] = 0x25; /* READ CAPACITY(10) */
+	xs.data = buf_a;
+	xs.datalen = 8;
+	g_done_count = 0;
+	g_step_timer_on_delay = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	g_step_timer_on_delay = false;
+	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
+	assert(buf_a[3] == 255 && buf_a[6] == 0x02 && buf_a[7] == 0x00); /* 256 sectors * 512B */
+	assert(emu_irq_asserted() == 0);
+	printf("[PASS] I2: Polled READ CAPACITY(10) via dynamic ASSIGN (256 sectors x 512B)\n");
+
+	/* ---- I3: Interrupt-driven WRITE(10) + READ(10) round-trip (4 KB) ---- */
+	for (i = 0; i < 4096; i++)
+		buf_a[i] = (uint8_t)((i * 37 + 11) & 0xff);
+	memset(buf_b, 0, 4096);
+
+	memset(&xs, 0, sizeof(xs));
+	xs.xs_periph = &p4;
+	xs.xs_control = XS_CTL_DATA_OUT;
+	xs.cmdlen = 10;
+	xs.cmd[0] = 0x2a; /* WRITE(10) */
+	xs.cmd[5] = 4;    /* LBA 4 */
+	xs.cmd[8] = 8;    /* 8 sectors = 4096B */
+	xs.data = buf_a;
+	xs.datalen = 4096;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
+
+	memset(&xs, 0, sizeof(xs));
+	xs.xs_periph = &p4;
+	xs.xs_control = XS_CTL_DATA_IN;
+	xs.cmdlen = 10;
+	xs.cmd[0] = 0x28; /* READ(10) */
+	xs.cmd[5] = 4;    /* LBA 4 */
+	xs.cmd[8] = 8;    /* 8 sectors */
+	xs.data = buf_b;
+	xs.datalen = 4096;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
+	assert(memcmp(buf_a, buf_b, 4096) == 0);
+	printf("[PASS] I3: Interrupt-driven 4 KB WRITE(10) + READ(10) round-trip verified\n");
+
+	/* ---- I4: Wide target 11 (pun[3]=1) + LUN 3 WRITE(10) + READ(10) ---- */
+	struct scsipi_periph p11 = { .periph_target = 11, .periph_lun = 3 };
+	for (i = 0; i < 512; i++)
+		buf_a[i] = (uint8_t)(0xa0 ^ (i & 0xff));
+	memset(buf_b, 0, 512);
+
+	memset(&xs, 0, sizeof(xs));
+	xs.xs_periph = &p11;
+	xs.xs_control = XS_CTL_DATA_OUT;
+	xs.cmdlen = 10;
+	xs.cmd[0] = 0x2a;
+	xs.cmd[5] = 1;
+	xs.cmd[8] = 1;
+	xs.data = buf_a;
+	xs.datalen = 512;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR);
+	assert(emu_disk11_last_lun() == 3);
+
+	xs.xs_control = XS_CTL_DATA_IN;
+	xs.cmd[0] = 0x28;
+	xs.data = buf_b;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR);
+	assert(memcmp(buf_a, buf_b, 512) == 0);
+	printf("[PASS] I4: Wide target 11 (pun[3]=1) + LUN 3 WRITE/READ round-trip verified\n");
+
+	/* ---- I5: Full 65,536-byte unaligned 17-segment zero-copy S/G DMA ---- */
+	for (i = 0; i < 65536; i++)
+		buf_a[i] = (uint8_t)((i * 13 + 7) & 0xff);
+	memset(buf_b, 0, 65536);
+
+	g_force_17seg_sg = true;
+	memset(&xs, 0, sizeof(xs));
+	xs.xs_periph = &p4;
+	xs.xs_control = XS_CTL_DATA_OUT;
+	xs.cmdlen = 10;
+	xs.cmd[0] = 0x2a;
+	xs.cmd[5] = 16;   /* LBA 16 */
+	xs.cmd[8] = 128;  /* 128 sectors = 65536B */
+	xs.data = buf_a;
+	xs.datalen = 65536;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
+
+	xs.xs_control = XS_CTL_DATA_IN;
+	xs.cmd[0] = 0x28;
+	xs.data = buf_b;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	g_force_17seg_sg = false;
+	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
+	assert(memcmp(buf_a, buf_b, 65536) == 0);
+	printf("[PASS] I5: Full 65,536-byte 17-segment S/G zero-copy DMA WRITE+READ verified\n");
+
+	/* ---- I6: Fault-injected CHECK CONDITION maps to XS_BUSY + SCSI_CHECK ---- */
+	emu_set_fault_check_cond(1);
+	memset(&xs, 0, sizeof(xs));
+	xs.xs_periph = &p4;
+	xs.xs_control = XS_CTL_DATA_IN;
+	xs.cmdlen = 10;
+	xs.cmd[0] = 0x28;
+	xs.cmd[8] = 1;
+	xs.data = buf_b;
+	xs.datalen = 512;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	emu_set_fault_check_cond(0);
+	assert(g_done_count == 1 && xs.status == SCSI_CHECK && xs.error == XS_BUSY && xs.resid == 512);
+	printf("[PASS] I6: Live emulator CHECK CONDITION -> driver XS_BUSY + SCSI_CHECK (resid=512)\n");
+
+	/* ---- I7: 1/2/3-byte concurrent write erratum serialized (never trips emulator trap) ---- */
+	struct scsipi_xfer xs_rd, xs_wr2;
+	memset(&xs_rd, 0, sizeof(xs_rd));
+	xs_rd.xs_periph = &p4;
+	xs_rd.xs_control = XS_CTL_DATA_IN;
+	xs_rd.cmdlen = 10;
+	xs_rd.cmd[0] = 0x28;
+	xs_rd.cmd[8] = 1;
+	xs_rd.data = buf_b;
+	xs_rd.datalen = 512;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_rd);
+
+	/* Concurrent 2-byte MODE SELECT(6) write while target 4 READ(10) is in flight */
+	memset(&xs_wr2, 0, sizeof(xs_wr2));
+	xs_wr2.xs_periph = &p11;
+	xs_wr2.xs_control = XS_CTL_DATA_OUT;
+	xs_wr2.cmdlen = 6;
+	xs_wr2.cmd[0] = 0x15;
+	xs_wr2.cmd[4] = 2;
+	xs_wr2.data = buf_a;
+	xs_wr2.datalen = 2;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_wr2);
+	assert(xs_wr2.error == XS_RESOURCE_SHORTAGE && g_done_count == 1);
+
+	/* Finish target 4 READ(10), then 2-byte write executes cleanly without tripping erratum trap */
+	drive_async_completion(&sc);
+	assert(xs_rd.error == XS_NOERROR && g_done_count == 2);
+	xs_wr2.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_wr2);
+	drive_async_completion(&sc);
+	assert(xs_wr2.error == XS_NOERROR && g_done_count == 3);
+	assert(emu_disk11_mode_select_writes() == 1);
+	printf("[PASS] I7: Concurrent 2-byte write serialized by driver; zero erratum traps\n");
+
+	/* ---- I8: Live timeout -> IM_ABORT_IMM_CMD -> clean recovery & subsequent I/O ---- */
+	memset(&xs, 0, sizeof(xs));
+	xs.xs_periph = &p4;
+	xs.xs_control = XS_CTL_DATA_IN;
+	xs.cmdlen = 10;
+	xs.cmd[0] = 0x28;
+	xs.cmd[8] = 1;
+	xs.data = buf_b;
+	xs.datalen = 512;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	/* Fire timeout before emulator completes SCB -> driver sends ABORT -> emulator raises IMM_OK */
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(emu_irq_asserted() > 0 && !emu_timer_pending());
+	assert(corv_intr(&sc) == 1);
+	assert(g_done_count == 1 && xs.error == XS_TIMEOUT && xs.resid == 512);
+	assert(!sc.sc_ldn[0].ldn_busy && !sc.sc_ccbs[0].ccb_dmamap->loaded);
+	assert(emu_irq_asserted() == 0);
+
+	/* Adapter stays healthy for subsequent I/O */
+	xs.error = 0;
+	xs.resid = 0;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
+	printf("[PASS] I8: Live timeout -> ABORT -> IMM_OK recovery leaves adapter healthy\n");
+
+	/* Cleanup allocated stub DMA maps */
+	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
+	for (i = 0; i < CORV_LDN_MAX; i++)
+		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
+	emu_close();
+
+	printf("ALL 8 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	return 0;
+}
