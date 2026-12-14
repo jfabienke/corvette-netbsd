@@ -64,7 +64,10 @@ struct corv_dma_pool {
 	struct corv_scb		 scb[CORV_LDN_MAX + 1];
 	struct corv_tsb		 tsb[CORV_LDN_MAX + 1];
 	struct corv_sge		 sge[CORV_LDN_MAX][CORV_MAX_SG];
-	struct corv_pos_info	 pos_info;
+	union {
+		struct corv_pos_info	 info;
+		uint8_t			 raw[CORV_POS_INFO_LEN_FW];
+	} pos_buf;
 };
 
 struct corv_softc {
@@ -95,6 +98,10 @@ struct corv_softc {
 	int			 sc_active_count;
 	bool			 sc_erratum_barrier;
 
+	/* HBA (LDN 0xF) synchronous command completion state */
+	bool			 sc_hba_done;
+	uint8_t			 sc_hba_event;
+
 	/* scsipi(9) state */
 	struct scsipi_adapter	 sc_adapter;
 	struct scsipi_channel	 sc_chan[CORV_MAX_BUS];
@@ -112,9 +119,9 @@ static void	corv_minphys(struct buf *);
 static int	corv_wait_not_busy(struct corv_softc *, int);
 static int	corv_wait_cmd_empty(struct corv_softc *, int);
 static int	corv_issue_cmd(struct corv_softc *, uint32_t, uint8_t);
-static int	corv_poll_hba(struct corv_softc *, int);
+static int	corv_poll_hba(struct corv_softc *, int, bool);
 static int	corv_get_pos_info(struct corv_softc *);
-static int	corv_assign_ldn(struct corv_softc *, int, int, int, int);
+static int	corv_assign_ldn(struct corv_softc *, int, int, int, int, int);
 static int	corv_alloc_ldn(struct corv_softc *, int, int, int);
 
 CFATTACH_DECL_NEW(corv_mca, sizeof(struct corv_softc),
@@ -192,26 +199,27 @@ corv_issue_cmd(struct corv_softc *sc, uint32_t cir_val, uint8_t attn)
 }
 
 /*
- * Poll for an HBA-level (LDN 0xF) interrupt completion during attach/reset.
+ * Poll for an HBA-level (LDN 0xF) interrupt completion (must hold sc_lock
+ * if called after attach; during attach interrupts are disabled).
+ * Dispatches any concurrent target LDN completions via corv_intr_locked().
  */
 static int
-corv_poll_hba(struct corv_softc *sc, int timeout_us)
+corv_poll_hba(struct corv_softc *sc, int timeout_us, bool accept_reset)
 {
-	while (timeout_us-- > 0) {
-		uint8_t bsr = corv_read_1(sc, CORV_REG_BSR);
-		if (bsr & CORV_BSR_INTR_REQ) {
-			uint8_t isr = corv_read_1(sc, CORV_REG_ISR);
-			uint8_t ldn = isr & CORV_ISR_LDN_MASK;
-			uint8_t event = isr & CORV_ISR_EVENT_MASK;
+	sc->sc_hba_done = false;
+	sc->sc_hba_event = 0;
 
-			corv_write_1(sc, CORV_REG_ATTN, CORV_ATTN_EOI | ldn);
-			if (ldn == CORV_LDN_HBA) {
-				if (event == CORV_ISR_SCB_OK ||
-				    event == CORV_ISR_SCB_RETRY ||
-				    event == CORV_ISR_IMM_OK)
-					return 0;
-				return EIO;
-			}
+	while (timeout_us-- > 0) {
+		(void)corv_intr_locked(sc, NULL);
+		if (sc->sc_hba_done) {
+			uint8_t ev = sc->sc_hba_event;
+			sc->sc_hba_done = false;
+			if (ev == CORV_ISR_SCB_OK ||
+			    ev == CORV_ISR_SCB_RETRY ||
+			    ev == CORV_ISR_IMM_OK ||
+			    (accept_reset && ev == 0x00))
+				return 0;
+			return EIO;
 		}
 		delay(1);
 	}
@@ -225,31 +233,40 @@ static int
 corv_get_pos_info(struct corv_softc *sc)
 {
 	struct corv_scb *scb = &sc->sc_pool->scb[CORV_LDN_HBA];
-	struct corv_pos_info *pi = &sc->sc_pool->pos_info;
-	int err;
+	struct corv_pos_info *pi = &sc->sc_pool->pos_buf.info;
+	uint32_t buflen = sc->sc_is_corvette ?
+	    CORV_POS_INFO_LEN_FW : CORV_POS_INFO_LEN_STD;
+	int err, retr;
 
-	memset(scb, 0, sizeof(*scb));
-	memset(pi, 0, sizeof(*pi));
+	for (retr = 0; retr < 3; retr++) {
+		memset(scb, 0, sizeof(*scb));
+		memset(&sc->sc_pool->pos_buf, 0, sizeof(sc->sc_pool->pos_buf));
 
-	scb->scb_cmd = htole16(CORV_CMD_GET_POS_INFO);
-	scb->scb_enable = htole16(CORV_ENA_READ_CTRL | CORV_ENA_SUPPRESS_SHORT);
-	scb->scb_buf_addr = htole32((uint32_t)(sc->sc_pool_paddr +
-	    offsetof(struct corv_dma_pool, pos_info)));
-	scb->scb_buf_len = htole32(sizeof(*pi));
-	scb->scb_tsb_addr = htole32((uint32_t)(sc->sc_pool_paddr +
-	    offsetof(struct corv_dma_pool, tsb[CORV_LDN_HBA])));
+		scb->scb_cmd = htole16(CORV_CMD_GET_POS_INFO);
+		scb->scb_enable = htole16(CORV_ENA_READ_CTRL |
+		    CORV_ENA_TSB_ON_ERR | CORV_ENA_RETRY |
+		    CORV_ENA_BYPASS_BUF | CORV_ENA_SUPPRESS_SHORT);
+		scb->scb_buf_addr = htole32((uint32_t)(sc->sc_pool_paddr +
+		    offsetof(struct corv_dma_pool, pos_buf)));
+		scb->scb_buf_len = htole32(buflen);
+		scb->scb_tsb_addr = htole32((uint32_t)(sc->sc_pool_paddr +
+		    offsetof(struct corv_dma_pool, tsb[CORV_LDN_HBA])));
 
-	bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0, sizeof(*sc->sc_pool),
-	    BUS_DMASYNC_PREWRITE | BUS_DMASYNC_PREREAD);
+		bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0,
+		    sizeof(*sc->sc_pool),
+		    BUS_DMASYNC_PREWRITE | BUS_DMASYNC_PREREAD);
 
-	err = corv_issue_cmd(sc,
-	    (uint32_t)(sc->sc_pool_paddr +
-	    offsetof(struct corv_dma_pool, scb[CORV_LDN_HBA])),
-	    CORV_ATTN_SCB | CORV_LDN_HBA);
-	if (err != 0)
-		return err;
+		err = corv_issue_cmd(sc,
+		    (uint32_t)(sc->sc_pool_paddr +
+		    offsetof(struct corv_dma_pool, scb[CORV_LDN_HBA])),
+		    CORV_ATTN_SCB | CORV_LDN_HBA);
+		if (err != 0)
+			continue;
 
-	err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US);
+		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, false);
+		if (err == 0)
+			break;
+	}
 	if (err != 0)
 		return err;
 
@@ -259,46 +276,70 @@ corv_get_pos_info(struct corv_softc *sc)
 	if (pi->int_level == 11 || pi->int_level == 14)
 		sc->sc_irq = pi->int_level;
 	if (sc->sc_is_corvette) {
-		uint16_t nbus = le16toh(pi->num_bus);
-		if (nbus == 1 || nbus == 2)
-			sc->sc_nbus = nbus;
-		if (pi->num_puns == 8 || pi->num_puns == 16)
-			sc->sc_ntargets = pi->num_puns;
+		/*
+		 * Extended POS4B bit 3 indicates Separate Bus / Wide mode
+		 * (verified against Linux ibmmca.c probe_bus_mode and real
+		 * Corvette hardware).
+		 */
+		if (pi->pos_4b & CORV_POS4B_SEPARATE_BUS) {
+			sc->sc_ntargets = 16;
+			sc->sc_nbus = (le16toh(pi->num_bus) == 2) ? 2 : 1;
+		} else {
+			sc->sc_ntargets = (pi->num_puns == 16) ? 16 : 8;
+			sc->sc_nbus = 1;
+		}
 	}
 
 #ifdef SCSIDEBUG
 	aprint_normal_dev(sc->sc_dev,
-	    "GET_POS_INFO: id=0x%04x irq=%u puns=%u luns=%u ldns=%u "
-	    "buses=%u conn=%u-bit\n",
-	    le16toh(pi->pos_id), pi->int_level, pi->num_puns, pi->num_luns,
-	    pi->num_ldns, le16toh(pi->num_bus), le16toh(pi->connector_size));
+	    "GET_POS_INFO: id=0x%04x irq=%u pos4b=0x%02x puns=%u luns=%u "
+	    "ldns=%u buses=%u conn=%u-bit\n",
+	    le16toh(pi->pos_id), pi->int_level, pi->pos_4b, pi->num_puns,
+	    pi->num_luns, pi->num_ldns, le16toh(pi->num_bus),
+	    (le16toh(pi->connector_size) & 0xf000) ? 16 : 32);
 #endif
 	return 0;
 }
 
 /*
- * Issue IM_ASSIGN_IMM_CMD (0x040E) to bind (bus, target, lun) -> ldn.
+ * Issue IM_ASSIGN_IMM_CMD (0x040E) to bind or remove (target, lun) -> ldn,
+ * and synchronously wait for HBA completion.
+ *
+ * Bit layout (IBM SCB spec / Linux ibmmca.c):
+ *   bits 15:0  = 0x040E (IM_ASSIGN_IMM_CMD)
+ *   bits 19:16 = ldn (0..14)
+ *   bits 22:20 = pun[2:0]
+ *   bit  23    = operation (0 = SET_LDN, 1 = REMOVE_LDN)
+ *   bits 26:24 = lun[2:0]
+ *   bit  27    = pun[3] (Corvette / IBM_SCSI2_FW wide target bit 3)
  */
 static int
-corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun)
+corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
+    int op)
 {
 	uint32_t imm;
+	int err, retr;
+
+	(void)bus;
 
 	imm = CORV_IMM_ASSIGN;
-	if (sc->sc_is_corvette) {
-		/* Corvette (IBM_SCSI2_FW) 32-bit ASSIGN encoding */
-		imm |= ((uint32_t)(ldn & 0x0f) << 16) |
-		       ((uint32_t)(target & 0x0f) << 20) |
-		       ((uint32_t)(lun & 0x07) << 24) |
-		       ((uint32_t)(bus & 0x01) << 27);
-	} else {
-		/* Spock (0x8EFF/0x8EFE) ASSIGN encoding */
-		imm |= ((uint32_t)(ldn & 0x0f) << 16) |
-		       ((uint32_t)(target & 0x07) << 20) |
-		       ((uint32_t)(lun & 0x07) << 24);
-	}
+	imm |= ((uint32_t)(ldn & 0x0f) << 16);
+	imm |= ((uint32_t)(target & 0x07) << 20);
+	imm |= ((uint32_t)(op & 0x01) << 23);
+	imm |= ((uint32_t)(lun & 0x07) << 24);
+	if (sc->sc_is_corvette)
+		imm |= ((uint32_t)(target & 0x08) << 24);
 
-	return corv_issue_cmd(sc, imm, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
+	for (retr = 0; retr < 3; retr++) {
+		err = corv_issue_cmd(sc, imm,
+		    CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
+		if (err != 0)
+			continue;
+		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, false);
+		if (err == 0)
+			return 0;
+	}
+	return err;
 }
 
 static int
@@ -337,7 +378,16 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 	if (lru_idx < 0)
 		return -1;
 
-	if (corv_assign_ldn(sc, lru_idx, bus, target, lun) != 0)
+	/* Evict prior mapping before reassigning */
+	if (sc->sc_ldn[lru_idx].ldn_mapped) {
+		if (corv_assign_ldn(sc, lru_idx, 0, 0, 0,
+		    CORV_ASSIGN_REMOVE) != 0)
+			return -1;
+		sc->sc_ldn[lru_idx].ldn_mapped = false;
+	}
+
+	if (corv_assign_ldn(sc, lru_idx, bus, target, lun,
+	    CORV_ASSIGN_SET) != 0)
 		return -1;
 
 	sc->sc_ldn[lru_idx].ldn_bus = bus;
@@ -360,14 +410,26 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	sc->sc_iot = ma->ma_iot;
 	sc->sc_dmat = ma->ma_dmat;
 	sc->sc_mca_id = ma->ma_id;
-	sc->sc_is_corvette = (ma->ma_id == CORV_MCA_ID_CORVETTE);
+	sc->sc_is_corvette = (ma->ma_id == MCA_PRODUCT_IBM_SCSI2_FW);
 	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_BIO);
 
 	io_idx = (ma->ma_pos[2] & CORV_POS2_IO_MASK) >> CORV_POS2_IO_SHIFT;
 	iobase = CORV_IO_BASE_MIN + (io_idx * CORV_IO_STRIDE);
-	sc->sc_irq = 14; /* Default IRQ 14 per @8EFC.ADF; refine via GET_POS_INFO */
-	sc->sc_adapter_id = (ma->ma_pos[4] & CORV_POS4_ID_MASK) >>
-	    CORV_POS4_ID_SHIFT;
+
+	sc->sc_irq = 14;
+	if (sc->sc_is_corvette && (ma->ma_pos[6] == 0) &&
+	    (ma->ma_pos[4] & CORV_POS4_IRQ11))
+		sc->sc_irq = 11;
+
+	if (sc->sc_is_corvette && ma->ma_pos[6] != 0) {
+		sc->sc_adapter_id = 7;
+	} else {
+		sc->sc_adapter_id = (ma->ma_pos[3] & CORV_POS3_ID_LO_MASK) >>
+		    CORV_POS3_ID_LO_SHIFT;
+		if (sc->sc_is_corvette)
+			sc->sc_adapter_id |=
+			    (ma->ma_pos[3] & CORV_POS3_ID_HI_BIT) >> 1;
+	}
 
 	if (sc->sc_is_corvette) {
 		sc->sc_ntargets = 16;
@@ -377,8 +439,9 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 		sc->sc_nbus = 1;
 	}
 
-	aprint_normal(" slot %d iobase 0x%lx irq %d: IBM %s\n",
+	aprint_normal(" slot %d iobase 0x%lx irq %d scsi-id %d: IBM %s\n",
 	    ma->ma_slot + 1, (unsigned long)iobase, sc->sc_irq,
+	    sc->sc_adapter_id,
 	    sc->sc_is_corvette ? "SCSI-2 Fast/Wide (Corvette)" :
 	    "SCSI Adapter (Spock)");
 
@@ -415,15 +478,23 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 		callout_init(&sc->sc_ccbs[i].ccb_timeout, CALLOUT_MPSAFE);
 	}
 
-	/* Hardware reset, enable DMA (interrupts off while polling GET_POS_INFO) */
+	/*
+	 * Hardware reset, enable DMA (interrupts off while draining reset
+	 * completion, querying GET_POS_INFO, and clearing default LDNs).
+	 */
 	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_HW_RESET);
 	delay(50);
 	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_ENABLE_DMA);
 	(void)corv_wait_not_busy(sc, CORV_CMD_TIMEOUT_US);
+	(void)corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, true);
 
 	if (corv_get_pos_info(sc) != 0)
 		aprint_verbose_dev(self,
 		    "GET_POS_INFO failed; using POS defaults\n");
+
+	/* Clear default firmware LDN mappings (0..14) before dynamic use */
+	for (i = 0; i < CORV_LDN_MAX; i++)
+		(void)corv_assign_ldn(sc, i, 0, 0, 0, CORV_ASSIGN_REMOVE);
 
 	sc->sc_ih = mca_intr_establish(ma->ma_mc, sc->sc_irq, IPL_BIO,
 	    corv_intr, sc);
@@ -482,6 +553,14 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 	case ADAPTER_REQ_RUN_XFER:
 		xs = arg;
 		periph = xs->xs_periph;
+
+		/* Never attempt to ASSIGN or select the HBA's own SCSI ID */
+		if (periph->periph_target == sc->sc_adapter_id) {
+			xs->error = XS_SELTIMEOUT;
+			scsipi_done(xs);
+			return;
+		}
+
 		small_write = ((xs->xs_control & XS_CTL_DATA_OUT) != 0 &&
 		    xs->datalen > 0 && xs->datalen < 4);
 
@@ -516,7 +595,8 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 		scb = &sc->sc_pool->scb[ldn];
 		memset(scb, 0, sizeof(*scb));
 
-		enable = CORV_ENA_RETRY | CORV_ENA_SUPPRESS_SHORT;
+		enable = CORV_ENA_RETRY | CORV_ENA_SUPPRESS_SHORT |
+		    CORV_ENA_BYPASS_BUF;
 		if (xs->xs_control & XS_CTL_DATA_IN)
 			enable |= CORV_ENA_READ_CTRL;
 
@@ -650,6 +730,9 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	if ((bsr & CORV_BSR_INTR_REQ) == 0)
 		return 0;
 
+	/* Wait for attention register not busy before reading ISR & EOI */
+	(void)corv_wait_not_busy(sc, 10000);
+
 	isr = corv_read_1(sc, CORV_REG_ISR);
 	event = isr & CORV_ISR_EVENT_MASK;
 	ldn = isr & CORV_ISR_LDN_MASK;
@@ -658,6 +741,12 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 
 	/* Always issue EOI for this LDN */
 	corv_write_1(sc, CORV_REG_ATTN, CORV_ATTN_EOI | ldn);
+
+	if (ldn == CORV_LDN_HBA) {
+		sc->sc_hba_event = event;
+		sc->sc_hba_done = true;
+		return 1;
+	}
 
 	if (ldn >= CORV_LDN_MAX || !sc->sc_ldn[ldn].ldn_busy)
 		return 1;

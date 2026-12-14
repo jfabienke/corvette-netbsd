@@ -90,6 +90,9 @@
 #define CORV_IMM_ABORT		0x040f	/* Abort command on LDN */
 #define CORV_IMM_FORMAT_PREP	0x0417	/* Format prepare */
 
+#define CORV_ASSIGN_SET		0	/* Bit 23 = 0: assign LDN */
+#define CORV_ASSIGN_REMOVE	1	/* Bit 23 = 1: remove/unmap LDN */
+
 /*
  * SCB Command Words (little-endian)
  */
@@ -122,14 +125,20 @@
 #define CORV_ENA_CHAIN_OK	0x0001	/* Chain next SCB on no error */
 
 /*
- * POS Register Bitfields (@8EFC.ADF)
+ * POS Register Bitfields (@8EFC.ADF & Linux ibmmca.c)
  */
+#define CORV_POS2_ENABLE	0x01	/* Bit 0 -> adapter enabled */
 #define CORV_POS2_IO_MASK	0x0e	/* Bits 3:1 -> I/O index 0..7 */
 #define CORV_POS2_IO_SHIFT	1
 #define CORV_POS3_ARB_MASK	0x0f	/* Bits 3:0 -> DMA arbitration level */
+#define CORV_POS3_ID_HI_BIT	0x10	/* Bit 4 -> HBA SCSI ID bit 3 (F/W) */
+#define CORV_POS3_ID_LO_MASK	0xe0	/* Bits 7:5 -> HBA SCSI ID bits 2:0 */
+#define CORV_POS3_ID_LO_SHIFT	5
+#define CORV_POS4_IRQ11		0x01	/* Bit 0 -> IRQ 11 (when POS6==0) */
 #define CORV_POS4_ID_MASK	0x78	/* Bits 6:3 -> HBA SCSI ID */
 #define CORV_POS4_ID_SHIFT	3
 #define CORV_POS4_MOVE_MODE	0x04	/* Bit 2 -> Move Mode enable */
+#define CORV_POS4B_SEPARATE_BUS	0x08	/* Extended POS4B bit 3: Separate/Wide */
 #define CORV_POS5_STREAM_100NS	0x01	/* Bit 0 -> 100ns streaming data */
 #define CORV_POS7_TARGET_DIS	0x80	/* Bit 7 -> 1 = Target Mode disabled */
 #define CORV_POS7_DISCON_DIS	0x40	/* Bit 6 -> 1 = Disconnect disabled */
@@ -137,6 +146,9 @@
 #define CORV_POS7_FAST_EXT	0x04	/* Bit 2 -> 1 = Fast SCSI External */
 #define CORV_POS7_WIDE_EXT_DIS	0x02	/* Bit 1 -> 1 = Wide Ext disabled */
 #define CORV_POS7_WIDE_INT_DIS	0x01	/* Bit 0 -> 1 = Wide Int disabled */
+
+#define CORV_POS_INFO_LEN_FW	256	/* Full GET_POS_INFO buffer for F/W */
+#define CORV_POS_INFO_LEN_STD	18	/* Standard GET_POS_INFO for Spock */
 
 /*
  * Wire-level DMA structures (all fields little-endian)

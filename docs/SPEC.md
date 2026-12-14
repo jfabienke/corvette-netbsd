@@ -90,7 +90,7 @@ All multi-byte fields in host RAM are **little-endian** and must be accessed wit
 - `uint32_t lba_or_cdblen` — LBA for block commands, or CDB length (`6`, `10`, `12`) in low byte for `0x241F`.
 - `uint32_t sys_buf_adr` — Physical address of data buffer or S/G list.
 - `uint32_t sys_buf_length` — Byte length of data buffer or S/G list (`n_sge * 8`).
-- `uint32_t tsb_adr` — Physical address of 28-byte Termination Status Block (`im_tsb`).
+- `uint32_t tsb_adr` — Physical address of 26-byte Termination Status Block (`im_tsb`).
 - `uint32_t scb_chain_adr` — Optional chained SCB physical address (`0` if unchained).
 - `union { struct { uint16_t count, length; } blk; uint8_t cdb[12]; }` — Block count/length or raw SCSI CDB.
 
@@ -98,7 +98,7 @@ All multi-byte fields in host RAM are **little-endian** and must be accessed wit
 - `uint32_t address` — 32-bit physical address.
 - `uint32_t byte_length` — Transfer length in bytes.
 
-### Termination Status Block (`im_tsb`, 28 bytes)
+### Termination Status Block (`im_tsb`, 26 bytes)
 - `uint16_t end_status`
 - `uint16_t retry_count` (or reserved)
 - `uint32_t residual_byte_count`

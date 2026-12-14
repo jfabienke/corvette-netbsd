@@ -190,12 +190,13 @@ corv_exec_get_pos_info(corvette_t *c, const corv_scb_t *scb)
     pi.pos_2          = c->pos_regs[2];
     pi.pos_3a         = c->pos_regs[3];
     pi.pos_4a         = c->pos_regs[4];
+    pi.pos_4b         = c->separate_bus ? 0x08 : 0x00;
     pi.pos_5          = c->pos_regs[5];
     pi.pos_6          = c->pos_regs[6];
     pi.int_level      = (uint8_t)c->irq;
-    pi.connector_size = 32;
+    pi.connector_size = 0x0000; /* 0 = 32-bit MCA slot; 0x1000 = 16-bit */
     pi.num_luns       = 8;
-    pi.num_puns       = 16;
+    pi.num_puns       = c->separate_bus ? 16 : 8;
     pi.num_ldns       = CORV_LDN_MAX;
     pi.num_bus        = c->separate_bus ? 2 : 1;
 
@@ -349,16 +350,25 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                 uint16_t cmd = (uint16_t)(c->cir & 0xffff);
                 if (cmd == CMD_ASSIGN) {
                     int a_ldn = (c->cir >> 16) & 0x0f;
-                    int a_pun = (c->cir >> 20) & 0x0f;
+                    int a_pun = ((c->cir >> 20) & 0x07) |
+                                ((c->cir >> 24) & 0x08);
+                    int a_rem = (c->cir >> 23) & 0x01;
                     int a_lun = (c->cir >> 24) & 0x07;
-                    int a_bus = (c->cir >> 27) & 0x01;
-                    if (a_ldn < CORV_LDN_MAX) {
+                    if (a_ldn >= CORV_LDN_MAX) {
+                        corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_FAIL);
+                    } else if (a_rem) {
+                        c->ldn[a_ldn].mapped = 0;
+                        c->ldn[a_ldn].target = -1;
+                        corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_IMM_COMPLETE);
+                    } else if (a_pun == c->adapter_id) {
+                        corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_FAIL);
+                    } else {
                         c->ldn[a_ldn].target = a_pun;
                         c->ldn[a_ldn].lun    = a_lun;
-                        c->ldn[a_ldn].bus    = a_bus;
+                        c->ldn[a_ldn].bus    = 0;
                         c->ldn[a_ldn].mapped = 1;
+                        corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_IMM_COMPLETE);
                     }
-                    corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_IMM_COMPLETE);
                 } else if (cmd == CMD_RESET || cmd == CMD_ABORT) {
                     corv_raise_irq(c, ldn, IRQ_TYPE_IMM_COMPLETE);
                 }
@@ -367,15 +377,62 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
             }
             break;
         }
-        case 5: /* Basic Control */
+        case 5: { /* Basic Control */
+            uint8_t prev = c->basic_ctrl;
             c->basic_ctrl = val;
             if (val & CTRL_RESET) {
-                c->status = STATUS_CMD_EMPTY;
+                c->status = STATUS_BUSY;
                 c->irq_status = 0;
                 picintclevel(1 << c->irq, NULL);
+            } else if (prev & CTRL_RESET) {
+                /* Falling edge of HW_RESET: default LDNs 0..6 + reset IRQ 0x0F */
+                memset(c->ldn, 0, sizeof(c->ldn));
+                for (int i = 0; i < 7; i++) {
+                    c->ldn[i].target = i;
+                    c->ldn[i].lun    = 0;
+                    c->ldn[i].mapped = 1;
+                }
+                c->status = STATUS_CMD_EMPTY | STATUS_IRQ;
+                c->irq_status = CORV_LDN_HBA;
+                if (c->basic_ctrl & CTRL_IRQ_ENA)
+                    picintlevel(1 << c->irq, NULL);
             }
             break;
+        }
         default:
+            break;
+    }
+}
+
+static uint16_t
+corv_io_readw(uint16_t port, void *priv)
+{
+    corvette_t *c = (corvette_t *)priv;
+    switch (port & 7) {
+        case 0:
+            return (uint16_t)(c->cir & 0xffffu);
+        case 2:
+            return (uint16_t)((c->cir >> 16) & 0xffffu);
+        default:
+            return (uint16_t)(corv_io_readb(port, priv) |
+                   ((uint16_t)corv_io_readb((uint16_t)(port + 1), priv) << 8));
+    }
+}
+
+static void
+corv_io_writew(uint16_t port, uint16_t val, void *priv)
+{
+    corvette_t *c = (corvette_t *)priv;
+    switch (port & 7) {
+        case 0:
+            c->cir = (c->cir & 0xffff0000u) | val;
+            break;
+        case 2:
+            c->cir = (c->cir & 0x0000ffffu) | ((uint32_t)val << 16);
+            break;
+        default:
+            corv_io_writeb(port, (uint8_t)(val & 0xff), priv);
+            corv_io_writeb((uint16_t)(port + 1), (uint8_t)(val >> 8), priv);
             break;
     }
 }
@@ -411,17 +468,18 @@ corv_mca_write(const uint16_t port, const uint8_t val, void *priv)
         return;
 
     if (c->io_base)
-        io_removehandler(c->io_base, 8, corv_io_readb, NULL, corv_io_readl,
-                         corv_io_writeb, NULL, corv_io_writel, c);
+        io_removehandler(c->io_base, 8, corv_io_readb, corv_io_readw, corv_io_readl,
+                         corv_io_writeb, corv_io_writew, corv_io_writel, c);
 
     c->pos_regs[idx] = val;
-    c->adapter_id    = (c->pos_regs[4] >> 3) & 0x0f;
+    c->adapter_id    = ((c->pos_regs[3] >> 5) & 0x07) |
+                       ((c->pos_regs[3] & 0x10) >> 1);
     c->separate_bus  = (c->pos_regs[7] & 0x08) ? 1 : 0;
 
     if (c->pos_regs[2] & 0x01) {
         c->io_base = (uint16_t)(0x3540 + (((c->pos_regs[2] >> 1) & 7) << 3));
-        io_sethandler(c->io_base, 8, corv_io_readb, NULL, corv_io_readl,
-                      corv_io_writeb, NULL, corv_io_writel, c);
+        io_sethandler(c->io_base, 8, corv_io_readb, corv_io_readw, corv_io_readl,
+                      corv_io_writeb, corv_io_writew, corv_io_writel, c);
     }
 }
 
