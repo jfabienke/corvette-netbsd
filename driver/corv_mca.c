@@ -1,0 +1,577 @@
+/*	$NetBSD$	*/
+
+/*-
+ * Copyright (c) 2026 The NetBSD Foundation, Inc.
+ * All rights reserved.
+ *
+ * IBM "Corvette" SCSI-2 Fast/Wide Adapter/A (MCA ID 0x8EFC)
+ * and Stage 1 Spock (0x8EFF/0x8EFE) bring-up driver for NetBSD/mca.
+ */
+
+#include <sys/cdefs.h>
+__KERNEL_RCSID(0, "$NetBSD$");
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/device.h>
+#include <sys/kernel.h>
+#include <sys/buf.h>
+#include <sys/bus.h>
+#include <sys/endian.h>
+#include <sys/intr.h>
+#include <sys/mutex.h>
+
+#include <dev/scsipi/scsi_all.h>
+#include <dev/scsipi/scsipi_all.h>
+#include <dev/scsipi/scsiconf.h>
+
+#include <dev/mca/mcareg.h>
+#include <dev/mca/mcavar.h>
+#include <dev/mca/mcadevs.h>
+
+#include <dev/mca/corvreg.h>
+
+#define CORV_MAX_BUS		2
+#define CORV_MAX_SG		16
+#define CORV_MAX_XFER		(64 * 1024)
+#define CORV_CMD_TIMEOUT_US	500000
+
+struct corv_ccb {
+	struct scsipi_xfer	*ccb_xs;
+	bus_dmamap_t		 ccb_dmamap;
+	int			 ccb_ldn;
+	int			 ccb_flags;
+#define CORV_CCB_ACTIVE		0x01
+#define CORV_CCB_SMALL_WRITE	0x02
+};
+
+struct corv_ldn {
+	int			 ldn_bus;
+	int			 ldn_target;
+	int			 ldn_lun;
+	bool			 ldn_mapped;
+	bool			 ldn_busy;
+	uint64_t		 ldn_last_used;
+	struct corv_ccb		*ldn_ccb;
+};
+
+struct corv_dma_pool {
+	struct corv_scb		 scb[CORV_LDN_MAX + 1];
+	struct corv_tsb		 tsb[CORV_LDN_MAX + 1];
+	struct corv_sge		 sge[CORV_LDN_MAX][CORV_MAX_SG];
+	struct corv_pos_info	 pos_info;
+};
+
+struct corv_softc {
+	device_t		 sc_dev;
+	bus_space_tag_t		 sc_iot;
+	bus_space_handle_t	 sc_ioh;
+	bus_dma_tag_t		 sc_dmat;
+	void			*sc_ih;
+	kmutex_t		 sc_lock;
+
+	uint16_t		 sc_mca_id;
+	bool			 sc_is_corvette;
+	int			 sc_nbus;
+	int			 sc_ntargets;
+	int			 sc_adapter_id;
+	int			 sc_irq;
+
+	/* DMA control pool */
+	bus_dmamap_t		 sc_pool_map;
+	bus_dma_segment_t	 sc_pool_seg;
+	struct corv_dma_pool	*sc_pool;
+	bus_addr_t		 sc_pool_paddr;
+
+	/* Dynamic LDN table (0..14) */
+	struct corv_ldn		 sc_ldn[CORV_LDN_MAX];
+	struct corv_ccb		 sc_ccbs[CORV_LDN_MAX];
+	uint64_t		 sc_lru_clock;
+	int			 sc_active_count;
+	bool			 sc_erratum_barrier;
+
+	/* scsipi(9) state */
+	struct scsipi_adapter	 sc_adapter;
+	struct scsipi_channel	 sc_chan[CORV_MAX_BUS];
+};
+
+static int	corv_mca_match(device_t, cfdata_t, void *);
+static void	corv_mca_attach(device_t, device_t, void *);
+static int	corv_intr(void *);
+static void	corv_scsipi_request(struct scsipi_channel *,
+		    scsipi_adapter_req_t, void *);
+static void	corv_minphys(struct buf *);
+
+static int	corv_wait_not_busy(struct corv_softc *, int);
+static int	corv_wait_cmd_empty(struct corv_softc *, int);
+static int	corv_issue_cmd(struct corv_softc *, uint32_t, uint8_t);
+static int	corv_assign_ldn(struct corv_softc *, int, int, int, int);
+static int	corv_alloc_ldn(struct corv_softc *, int, int, int);
+
+CFATTACH_DECL_NEW(corv_mca, sizeof(struct corv_softc),
+    corv_mca_match, corv_mca_attach, NULL, NULL);
+
+static inline uint8_t
+corv_read_1(struct corv_softc *sc, bus_size_t reg)
+{
+	return bus_space_read_1(sc->sc_iot, sc->sc_ioh, reg);
+}
+
+static inline void
+corv_write_1(struct corv_softc *sc, bus_size_t reg, uint8_t val)
+{
+	bus_space_write_1(sc->sc_iot, sc->sc_ioh, reg, val);
+}
+
+static inline void
+corv_write_4(struct corv_softc *sc, bus_size_t reg, uint32_t val)
+{
+	bus_space_write_4(sc->sc_iot, sc->sc_ioh, reg, val);
+}
+
+static int
+corv_mca_match(device_t parent, cfdata_t match, void *aux)
+{
+	struct mca_attach_args *ma = aux;
+
+	switch (ma->ma_id) {
+	case CORV_MCA_ID_CORVETTE:
+	case CORV_MCA_ID_SPOCK_CACHE:
+	case CORV_MCA_ID_SPOCK:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static int
+corv_wait_not_busy(struct corv_softc *sc, int timeout_us)
+{
+	while (timeout_us-- > 0) {
+		if ((corv_read_1(sc, CORV_REG_BSR) & CORV_BSR_BUSY) == 0)
+			return 0;
+		delay(1);
+	}
+	return ETIMEDOUT;
+}
+
+static int
+corv_wait_cmd_empty(struct corv_softc *sc, int timeout_us)
+{
+	while (timeout_us-- > 0) {
+		uint8_t bsr = corv_read_1(sc, CORV_REG_BSR);
+		if ((bsr & CORV_BSR_CMD_FULL) == 0 &&
+		    (bsr & CORV_BSR_BUSY) == 0)
+			return 0;
+		delay(1);
+	}
+	return ETIMEDOUT;
+}
+
+static int
+corv_issue_cmd(struct corv_softc *sc, uint32_t cir_val, uint8_t attn)
+{
+	int err;
+
+	err = corv_wait_cmd_empty(sc, CORV_CMD_TIMEOUT_US);
+	if (err != 0)
+		return err;
+
+	corv_write_4(sc, CORV_REG_CIR, cir_val);
+	corv_write_1(sc, CORV_REG_ATTN, attn);
+	return 0;
+}
+
+/*
+ * Issue IM_ASSIGN_IMM_CMD (0x040E) to bind (bus, target, lun) -> ldn.
+ */
+static int
+corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun)
+{
+	uint32_t imm;
+
+	imm = CORV_IMM_ASSIGN;
+	if (sc->sc_is_corvette) {
+		/* Corvette (IBM_SCSI2_FW) 32-bit ASSIGN encoding */
+		imm |= ((uint32_t)(ldn & 0x0f) << 16) |
+		       ((uint32_t)(target & 0x0f) << 20) |
+		       ((uint32_t)(lun & 0x07) << 24) |
+		       ((uint32_t)(bus & 0x01) << 27);
+	} else {
+		/* Spock (0x8EFF/0x8EFE) ASSIGN encoding */
+		imm |= ((uint32_t)(ldn & 0x0f) << 16) |
+		       ((uint32_t)(target & 0x07) << 20) |
+		       ((uint32_t)(lun & 0x07) << 24);
+	}
+
+	return corv_issue_cmd(sc, imm, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
+}
+
+static int
+corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
+{
+	int i, lru_idx = -1;
+	uint64_t lru_min = UINT64_MAX;
+
+	/* 1. Fast path: already mapped */
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		if (sc->sc_ldn[i].ldn_mapped &&
+		    sc->sc_ldn[i].ldn_bus == bus &&
+		    sc->sc_ldn[i].ldn_target == target &&
+		    sc->sc_ldn[i].ldn_lun == lun) {
+			if (sc->sc_ldn[i].ldn_busy)
+				return -1;
+			sc->sc_ldn[i].ldn_last_used = ++sc->sc_lru_clock;
+			return i;
+		}
+	}
+
+	/* 2. Find unmapped or LRU idle LDN */
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		if (sc->sc_ldn[i].ldn_busy)
+			continue;
+		if (!sc->sc_ldn[i].ldn_mapped) {
+			lru_idx = i;
+			break;
+		}
+		if (sc->sc_ldn[i].ldn_last_used < lru_min) {
+			lru_min = sc->sc_ldn[i].ldn_last_used;
+			lru_idx = i;
+		}
+	}
+
+	if (lru_idx < 0)
+		return -1;
+
+	if (corv_assign_ldn(sc, lru_idx, bus, target, lun) != 0)
+		return -1;
+
+	sc->sc_ldn[lru_idx].ldn_bus = bus;
+	sc->sc_ldn[lru_idx].ldn_target = target;
+	sc->sc_ldn[lru_idx].ldn_lun = lun;
+	sc->sc_ldn[lru_idx].ldn_mapped = true;
+	sc->sc_ldn[lru_idx].ldn_last_used = ++sc->sc_lru_clock;
+	return lru_idx;
+}
+
+static void
+corv_mca_attach(device_t parent, device_t self, void *aux)
+{
+	struct mca_attach_args *ma = aux;
+	struct corv_softc *sc = device_private(self);
+	bus_addr_t iobase;
+	int io_idx, rseg, i;
+
+	sc->sc_dev = self;
+	sc->sc_iot = ma->ma_iot;
+	sc->sc_dmat = ma->ma_dmat;
+	sc->sc_mca_id = ma->ma_id;
+	sc->sc_is_corvette = (ma->ma_id == CORV_MCA_ID_CORVETTE);
+	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_BIO);
+
+	io_idx = (ma->ma_pos[2] & CORV_POS2_IO_MASK) >> CORV_POS2_IO_SHIFT;
+	iobase = CORV_IO_BASE_MIN + (io_idx * CORV_IO_STRIDE);
+	sc->sc_irq = 14; /* Default IRQ 14 per @8EFC.ADF; refine via GET_POS_INFO */
+	sc->sc_adapter_id = (ma->ma_pos[4] & CORV_POS4_ID_MASK) >>
+	    CORV_POS4_ID_SHIFT;
+
+	if (sc->sc_is_corvette) {
+		sc->sc_ntargets = 16;
+		sc->sc_nbus = (ma->ma_pos[7] & CORV_POS7_BUS_SEPARATE) ? 2 : 1;
+	} else {
+		sc->sc_ntargets = 8;
+		sc->sc_nbus = 1;
+	}
+
+	aprint_normal(" slot %d iobase 0x%lx irq %d: IBM %s\n",
+	    ma->ma_slot + 1, (unsigned long)iobase, sc->sc_irq,
+	    sc->sc_is_corvette ? "SCSI-2 Fast/Wide (Corvette)" :
+	    "SCSI Adapter (Spock)");
+
+	if (bus_space_map(sc->sc_iot, iobase, CORV_IO_SIZE, 0, &sc->sc_ioh)) {
+		aprint_error_dev(self, "cannot map I/O space\n");
+		return;
+	}
+
+	/* Allocate DMA control pool for SCB/TSB/SGE/POS_INFO */
+	if (bus_dmamem_alloc(sc->sc_dmat, sizeof(*sc->sc_pool), PAGE_SIZE, 0,
+	    &sc->sc_pool_seg, 1, &rseg, BUS_DMA_NOWAIT) != 0 ||
+	    bus_dmamem_map(sc->sc_dmat, &sc->sc_pool_seg, rseg,
+	    sizeof(*sc->sc_pool), (void **)&sc->sc_pool,
+	    BUS_DMA_NOWAIT | BUS_DMA_COHERENT) != 0 ||
+	    bus_dmamap_create(sc->sc_dmat, sizeof(*sc->sc_pool), 1,
+	    sizeof(*sc->sc_pool), 0, BUS_DMA_NOWAIT, &sc->sc_pool_map) != 0 ||
+	    bus_dmamap_load(sc->sc_dmat, sc->sc_pool_map, sc->sc_pool,
+	    sizeof(*sc->sc_pool), NULL, BUS_DMA_NOWAIT) != 0) {
+		aprint_error_dev(self, "cannot allocate DMA control pool\n");
+		return;
+	}
+	memset(sc->sc_pool, 0, sizeof(*sc->sc_pool));
+	sc->sc_pool_paddr = sc->sc_pool_map->dm_segs[0].ds_addr;
+
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		if (bus_dmamap_create(sc->sc_dmat, CORV_MAX_XFER, CORV_MAX_SG,
+		    CORV_MAX_XFER, 0, BUS_DMA_NOWAIT | BUS_DMA_ALLOCNOW,
+		    &sc->sc_ccbs[i].ccb_dmamap) != 0) {
+			aprint_error_dev(self, "cannot create CCB DMA map %d\n", i);
+			return;
+		}
+		sc->sc_ccbs[i].ccb_ldn = i;
+	}
+
+	/* Hardware reset and enable DMA + interrupts */
+	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_HW_RESET);
+	delay(50);
+	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_ENABLE_DMA | CORV_BCR_ENABLE_INTR);
+	(void)corv_wait_not_busy(sc, CORV_CMD_TIMEOUT_US);
+
+	sc->sc_ih = mca_intr_establish(ma->ma_mc, sc->sc_irq, IPL_BIO,
+	    corv_intr, sc);
+	if (sc->sc_ih == NULL) {
+		aprint_error_dev(self, "cannot establish interrupt %d\n",
+		    sc->sc_irq);
+		return;
+	}
+
+	/* Wire up scsipi(9) adapter & channels */
+	sc->sc_adapter.adapt_dev = self;
+	sc->sc_adapter.adapt_nchannels = sc->sc_nbus;
+	sc->sc_adapter.adapt_openings = CORV_LDN_MAX;
+	sc->sc_adapter.adapt_max_periph = 1;
+	sc->sc_adapter.adapt_request = corv_scsipi_request;
+	sc->sc_adapter.adapt_minphys = corv_minphys;
+
+	for (i = 0; i < sc->sc_nbus; i++) {
+		struct scsipi_channel *chan = &sc->sc_chan[i];
+		chan->chan_adapter = &sc->sc_adapter;
+		chan->chan_bustype = &scsi_bustype;
+		chan->chan_channel = i;
+		chan->chan_ntargets = sc->sc_ntargets;
+		chan->chan_nluns = 8;
+		chan->chan_id = sc->sc_adapter_id;
+		config_found(self, chan, scsiprint, CFARGS_NONE);
+	}
+}
+
+static void
+corv_minphys(struct buf *bp)
+{
+	if (bp->b_bcount > CORV_MAX_XFER)
+		bp->b_bcount = CORV_MAX_XFER;
+	minphys(bp);
+}
+
+static void
+corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
+    void *arg)
+{
+	struct corv_softc *sc = device_private(chan->chan_adapter->adapt_dev);
+	struct scsipi_xfer *xs;
+	struct scsipi_periph *periph;
+	struct corv_ccb *ccb;
+	struct corv_scb *scb;
+	struct corv_sge *sge;
+	int ldn, seg, err;
+	uint16_t enable;
+	bool small_write;
+
+	switch (req) {
+	case ADAPTER_REQ_RUN_XFER:
+		xs = arg;
+		periph = xs->xs_periph;
+		small_write = ((xs->xs_control & XS_CTL_DATA_OUT) != 0 &&
+		    xs->datalen > 0 && xs->datalen < 4);
+
+		mutex_enter(&sc->sc_lock);
+
+		/*
+		 * 1/2/3-byte concurrent write erratum mitigation:
+		 * Serialize small writes so no other SCB runs concurrently.
+		 */
+		if (sc->sc_erratum_barrier ||
+		    (small_write && sc->sc_active_count > 0)) {
+			mutex_exit(&sc->sc_lock);
+			xs->error = XS_RESOURCE_SHORTAGE;
+			scsipi_done(xs);
+			return;
+		}
+
+		ldn = corv_alloc_ldn(sc, chan->chan_channel,
+		    periph->periph_target, periph->periph_lun);
+		if (ldn < 0) {
+			mutex_exit(&sc->sc_lock);
+			xs->error = XS_RESOURCE_SHORTAGE;
+			scsipi_done(xs);
+			return;
+		}
+
+		ccb = &sc->sc_ccbs[ldn];
+		ccb->ccb_xs = xs;
+		ccb->ccb_flags = CORV_CCB_ACTIVE |
+		    (small_write ? CORV_CCB_SMALL_WRITE : 0);
+
+		scb = &sc->sc_pool->scb[ldn];
+		memset(scb, 0, sizeof(*scb));
+
+		enable = CORV_ENA_RETRY | CORV_ENA_SUPPRESS_SHORT;
+		if (xs->xs_control & XS_CTL_DATA_IN)
+			enable |= CORV_ENA_READ_CTRL;
+
+		scb->scb_cmd = htole16(CORV_CMD_OTHER_SCSI);
+		scb->scb_u1.cdb_len = htole32((uint32_t)xs->cmdlen);
+		memcpy(scb->scb_u2.cdb, xs->cmd,
+		    uimin(xs->cmdlen, sizeof(scb->scb_u2.cdb)));
+
+		scb->scb_tsb_addr = htole32((uint32_t)(sc->sc_pool_paddr +
+		    offsetof(struct corv_dma_pool, tsb[ldn])));
+
+		if (xs->datalen > 0) {
+			err = bus_dmamap_load(sc->sc_dmat, ccb->ccb_dmamap,
+			    xs->data, xs->datalen, NULL,
+			    (xs->xs_control & XS_CTL_NOSLEEP) ?
+			    BUS_DMA_NOWAIT : BUS_DMA_WAITOK);
+			if (err != 0) {
+				ccb->ccb_flags = 0;
+				mutex_exit(&sc->sc_lock);
+				xs->error = XS_DRIVER_STUFFUP;
+				scsipi_done(xs);
+				return;
+			}
+			bus_dmamap_sync(sc->sc_dmat, ccb->ccb_dmamap, 0,
+			    ccb->ccb_dmamap->dm_mapsize,
+			    (xs->xs_control & XS_CTL_DATA_IN) ?
+			    BUS_DMASYNC_PREREAD : BUS_DMASYNC_PREWRITE);
+
+			if (ccb->ccb_dmamap->dm_nsegs == 1) {
+				scb->scb_buf_addr = htole32(
+				    (uint32_t)ccb->ccb_dmamap->dm_segs[0].ds_addr);
+				scb->scb_buf_len = htole32(
+				    (uint32_t)ccb->ccb_dmamap->dm_segs[0].ds_len);
+			} else {
+				enable |= CORV_ENA_SG_LIST;
+				sge = sc->sc_pool->sge[ldn];
+				for (seg = 0; seg < ccb->ccb_dmamap->dm_nsegs; seg++) {
+					sge[seg].sge_addr = htole32(
+					    (uint32_t)ccb->ccb_dmamap->dm_segs[seg].ds_addr);
+					sge[seg].sge_len = htole32(
+					    (uint32_t)ccb->ccb_dmamap->dm_segs[seg].ds_len);
+				}
+				scb->scb_buf_addr = htole32((uint32_t)(
+				    sc->sc_pool_paddr +
+				    offsetof(struct corv_dma_pool, sge[ldn][0])));
+				scb->scb_buf_len = htole32(
+				    (uint32_t)(ccb->ccb_dmamap->dm_nsegs *
+				    sizeof(struct corv_sge)));
+			}
+		}
+
+		scb->scb_enable = htole16(enable);
+
+		bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0,
+		    sizeof(*sc->sc_pool),
+		    BUS_DMASYNC_PREWRITE | BUS_DMASYNC_PREREAD);
+
+		sc->sc_ldn[ldn].ldn_busy = true;
+		sc->sc_ldn[ldn].ldn_ccb = ccb;
+		sc->sc_active_count++;
+		if (small_write)
+			sc->sc_erratum_barrier = true;
+
+		err = corv_issue_cmd(sc,
+		    (uint32_t)(sc->sc_pool_paddr +
+		    offsetof(struct corv_dma_pool, scb[ldn])),
+		    CORV_ATTN_LONG_SCB | (uint8_t)ldn);
+		if (err != 0) {
+			sc->sc_ldn[ldn].ldn_busy = false;
+			sc->sc_active_count--;
+			if (small_write)
+				sc->sc_erratum_barrier = false;
+			if (xs->datalen > 0)
+				bus_dmamap_unload(sc->sc_dmat, ccb->ccb_dmamap);
+			ccb->ccb_flags = 0;
+			mutex_exit(&sc->sc_lock);
+			xs->error = XS_DRIVER_STUFFUP;
+			scsipi_done(xs);
+			return;
+		}
+
+		mutex_exit(&sc->sc_lock);
+		break;
+
+	case ADAPTER_REQ_GROW_RESOURCES:
+	case ADAPTER_REQ_SET_XFER_MODE:
+		break;
+	}
+}
+
+static int
+corv_intr(void *arg)
+{
+	struct corv_softc *sc = arg;
+	uint8_t bsr, isr, event, ldn;
+	struct corv_ccb *ccb;
+	struct scsipi_xfer *xs;
+	struct corv_tsb *tsb;
+
+	mutex_enter(&sc->sc_lock);
+
+	bsr = corv_read_1(sc, CORV_REG_BSR);
+	if ((bsr & CORV_BSR_INTR_REQ) == 0) {
+		mutex_exit(&sc->sc_lock);
+		return 0;
+	}
+
+	isr = corv_read_1(sc, CORV_REG_ISR);
+	event = isr & CORV_ISR_EVENT_MASK;
+	ldn = isr & CORV_ISR_LDN_MASK;
+
+	/* Always issue EOI for this LDN */
+	corv_write_1(sc, CORV_REG_ATTN, CORV_ATTN_EOI | ldn);
+
+	if (ldn >= CORV_LDN_MAX || !sc->sc_ldn[ldn].ldn_busy) {
+		mutex_exit(&sc->sc_lock);
+		return 1;
+	}
+
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0, sizeof(*sc->sc_pool),
+	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+
+	ccb = sc->sc_ldn[ldn].ldn_ccb;
+	xs = ccb->ccb_xs;
+	tsb = &sc->sc_pool->tsb[ldn];
+
+	if (xs->datalen > 0) {
+		bus_dmamap_sync(sc->sc_dmat, ccb->ccb_dmamap, 0,
+		    ccb->ccb_dmamap->dm_mapsize,
+		    (xs->xs_control & XS_CTL_DATA_IN) ?
+		    BUS_DMASYNC_POSTREAD : BUS_DMASYNC_POSTWRITE);
+		bus_dmamap_unload(sc->sc_dmat, ccb->ccb_dmamap);
+	}
+
+	sc->sc_ldn[ldn].ldn_busy = false;
+	sc->sc_ldn[ldn].ldn_ccb = NULL;
+	sc->sc_active_count--;
+	if (ccb->ccb_flags & CORV_CCB_SMALL_WRITE)
+		sc->sc_erratum_barrier = false;
+	ccb->ccb_flags = 0;
+
+	switch (event) {
+	case CORV_ISR_SCB_OK:
+	case CORV_ISR_SCB_RETRY:
+		xs->error = XS_NOERROR;
+		xs->resid = 0;
+		break;
+	default:
+		xs->status = tsb->tsb_dev_status;
+		xs->resid = (int)le32toh(tsb->tsb_residual);
+		if (xs->status == SCSI_CHECK)
+			xs->error = XS_BUSY; /* TODO: auto-sense or XS_SHORTSENSE */
+		else
+			xs->error = XS_DRIVER_STUFFUP;
+		break;
+	}
+
+	mutex_exit(&sc->sc_lock);
+	scsipi_done(xs);
+	return 1;
+}
