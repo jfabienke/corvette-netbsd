@@ -1,0 +1,20 @@
+# $NetBSD$
+#
+# GENERIC_CORVETTE -- NetBSD/i386 kernel for IBM PS/2 MCA Corvette (0x8EFC)
+# and Stage 1 Spock (0x8EFF) bring-up under 86Box.
+
+include "arch/i386/conf/GENERIC"
+
+options 	MCAVERBOSE
+options 	SCSIDEBUG
+options 	DDB
+options 	DDB_ONPANIC=1
+
+# MCA bus and IBM Corvette / Spock SCSI HBA
+mca0		at mainbus?
+corv*		at mca? slot ?
+scsibus*	at corv?
+
+# ESDI boot disk (Stage 1 rootfs isolation on PS/2 Model 80)
+edc*		at mca? slot ?
+ed*		at edc? drive ?
