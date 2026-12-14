@@ -48,7 +48,11 @@ ALL 12 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
 [PASS] T11 (R2): Missing delayed ABORT ack escalates via bounded timer and recovers LDN
 [PASS] T12 (R2): HW_FAIL during ldn_abort_ack_pending escalates to HBA reset
 [PASS] T13: LDN reused during polled scsipi_done() leaves new request untouched
-ALL 14 PRODUCTION DRIVER REGRESSION TESTS PASSED.
+[PASS] T14 (R6): ASSIGN timeout resets/offlines HBA; stale IMM_OK cannot validate next mapping
+[PASS] T15 (R9): Offline adapter returns 0 on shared IRQ with 0xFF bus without touching registers
+[PASS] T16: Draining timeout callout with early IMM_OK leaves no spurious reset or timer
+[PASS] T17: Draining timeout callout with missing ACK arms bounded timer and escalates
+ALL 18 PRODUCTION DRIVER REGRESSION TESTS PASSED.
 ==> [3/3] Production 86Box emulator regression suite (scsi_corvette.c) [CC=cc]
 [PASS] E1 (H1a): READ CAPACITY (8B) -> READ(10) (512B) transfers full 512B (resid=0)
 [PASS] E2 (H2): 64 KB S/G BUSY reports payload residual=65536 (not 136)
@@ -56,7 +60,10 @@ ALL 14 PRODUCTION DRIVER REGRESSION TESTS PASSED.
 [PASS] E4 (C2): Production emulator sequences pending 0x10 then delayed 0xA0
 [PASS] E5 (R3): Short DATA OUT without SUPPRESS_SHORT rejected without phase1 commit
 [PASS] E6: Busy LDN rejects second SCB with SEQ_ERR (0xF0) and preserves pending cmd
-ALL 6 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
+[PASS] E7 (R7): POS2 disable & BCR DMA=0 halt pending DMA with zero guest RAM writes
+[PASS] E8 (R8a): SET_LDN against active write rejected; original target 4 preserved
+[PASS] E9 (R8b): REMOVE_LDN against active cmd rejected; succeeds after completion
+ALL 9 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
 ==> ALL HOST TEST SUITES PASSED.
 ```
 

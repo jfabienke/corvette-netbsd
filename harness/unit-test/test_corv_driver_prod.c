@@ -169,10 +169,14 @@ static struct {
 	bool fail_pos_isolate;
 	bool fail_remove_ldn;
 	bool auto_imm_ack;
+	bool suppress_set_ack;
 	bool auto_scb_ok_once;
 	bool force_callout_expired;
+	bool floating_bus_ff;
 	int pos2;
 	int panic_count;
+	int reg_read_count;
+	int reg_write_count;
 	void (*on_scsipi_done)(struct scsipi_xfer *);
 	int assign_remove_count;
 	int assign_set_count;
@@ -256,6 +260,9 @@ static uint8_t
 bus_space_read_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg)
 {
 	(void)t; (void)h;
+	g_hw.reg_read_count++;
+	if (g_hw.floating_bus_ff)
+		return 0xff;
 	if (reg == 7) /* BSR */
 		return g_hw.bsr;
 	if (reg == 6) /* ISR */
@@ -270,6 +277,7 @@ static void
 bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8_t val)
 {
 	(void)t; (void)h;
+	g_hw.reg_write_count++;
 	if (reg == 5) { /* BCR */
 		uint8_t prev = g_hw.bcr;
 		g_hw.bcr = val;
@@ -304,7 +312,8 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 						hw_push_isr(0xa0 | 0x0f);
 				} else {
 					g_hw.assign_set_count++;
-					if (g_hw.auto_imm_ack)
+					if (g_hw.auto_imm_ack &&
+					    !g_hw.suppress_set_ack)
 						hw_push_isr(0xa0 | 0x0f);
 				}
 			}
@@ -319,6 +328,7 @@ static void
 bus_space_write_4(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint32_t val)
 {
 	(void)t; (void)h;
+	g_hw.reg_write_count++;
 	if (reg == 0)
 		g_hw.cir = val;
 }
@@ -718,6 +728,97 @@ main(void)
 	assert(sc.sc_reset_gen == 0 && g_hw.panic_count == 0);
 	printf("[PASS] T13: LDN reused during polled scsipi_done() leaves new request untouched\n");
 
-	printf("ALL 14 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T14 (R6): ASSIGN timeout resets HBA so stale IMM_OK cannot validate next mapping ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	g_hw.suppress_set_ack = true;
+	mutex_enter(&sc.sc_lock);
+	int r_first = corv_alloc_ldn(&sc, 0, 4, 0);
+	mutex_exit(&sc.sc_lock);
+	/* Submitted once (no 3x stacking), escalated to full HBA reset */
+	assert(r_first == -1);
+	assert(g_hw.assign_set_count == 1);
+	assert(sc.sc_reset_gen == 1 && !sc.sc_offline && !sc.sc_hba_busy);
+	assert(!sc.sc_ldn[0].ldn_mapped);
+	/* Even if a stale 0xAF was pending before reset, reset flushed it; next unacked SET also fails */
+	mutex_enter(&sc.sc_lock);
+	int r_second = corv_alloc_ldn(&sc, 0, 5, 0);
+	mutex_exit(&sc.sc_lock);
+	assert(r_second == -1 && g_hw.assign_set_count == 2);
+	assert(sc.sc_reset_gen == 2 && !sc.sc_ldn[0].ldn_mapped);
+	/* If HBA reset fails on ASSIGN timeout, adapter goes offline and rejects later mapping even with 0xAF queued */
+	g_hw.fail_hw_reset = true;
+	g_hw.fail_pos_isolate = false;
+	mutex_enter(&sc.sc_lock);
+	int r_third = corv_alloc_ldn(&sc, 0, 6, 0);
+	mutex_exit(&sc.sc_lock);
+	assert(r_third == -1 && sc.sc_offline);
+	hw_push_isr(CORV_ISR_IMM_OK | CORV_LDN_HBA);
+	mutex_enter(&sc.sc_lock);
+	assert(corv_alloc_ldn(&sc, 0, 6, 0) == -1);
+	mutex_exit(&sc.sc_lock);
+	assert(g_hw.assign_set_count == 3 && !sc.sc_ldn[0].ldn_mapped);
+	printf("[PASS] T14 (R6): ASSIGN timeout resets/offlines HBA; stale IMM_OK cannot validate next mapping\n");
+
+	/* ---- T15 (R9): Shared interrupt after POS2 isolation returns 0 without register access ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_offline = true;
+	g_hw.pos2 = 0x00;
+	g_hw.floating_bus_ff = true;
+	g_hw.reg_read_count = 0;
+	g_hw.reg_write_count = 0;
+	g_hw.last_attn = 0;
+	assert(corv_intr(&sc) == 0);
+	assert(g_hw.reg_read_count == 0 && g_hw.reg_write_count == 0);
+	assert(g_hw.last_attn == 0);
+	printf("[PASS] T15 (R9): Offline adapter returns 0 on shared IRQ with 0xFF bus without touching registers\n");
+
+	/* ---- T16: Original timeout callout draining when delayed ACK arrives ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
+	g_hw.force_callout_expired = true;
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_ldn[0].ldn_abort_ack_pending && sc.sc_ldn[0].ldn_draining);
+	assert(!sc.sc_ccbs[0].ccb_timeout.pending);
+	/* Delayed IMM_OK arrives before stale callout finishes draining */
+	g_hw.force_callout_expired = false;
+	hw_push_isr(CORV_ISR_IMM_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(!sc.sc_ldn[0].ldn_abort_ack_pending);
+	/* Stale callout drains: must NOT arm a new timer or trigger reset */
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(!sc.sc_ldn[0].ldn_draining && !sc.sc_ccbs[0].ccb_armed);
+	assert(!sc.sc_ccbs[0].ccb_timeout.pending && sc.sc_reset_gen == 0);
+	printf("[PASS] T16: Draining timeout callout with early IMM_OK leaves no spurious reset or timer\n");
+
+	/* ---- T17: Original timeout callout draining with missing ACK arms recovery timer ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
+	g_hw.force_callout_expired = true;
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_ldn[0].ldn_abort_ack_pending && sc.sc_ldn[0].ldn_draining);
+	assert(!sc.sc_ccbs[0].ccb_timeout.pending);
+	/* Stale callout drains with ACK still missing -> arms bounded recovery timer */
+	g_hw.force_callout_expired = false;
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(!sc.sc_ldn[0].ldn_draining && sc.sc_ldn[0].ldn_abort_ack_pending);
+	assert(sc.sc_ccbs[0].ccb_armed && sc.sc_ccbs[0].ccb_timeout.pending);
+	assert(sc.sc_reset_gen == 0);
+	/* Bounded recovery timer expires -> escalates to HBA reset */
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(sc.sc_reset_gen == 1 && !sc.sc_ldn[0].ldn_abort_ack_pending);
+	printf("[PASS] T17: Draining timeout callout with missing ACK arms bounded timer and escalates\n");
+
+	printf("ALL 18 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

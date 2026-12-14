@@ -490,11 +490,18 @@ corv_get_pos_info(struct corv_softc *sc)
 		    (uint32_t)(sc->sc_pool_paddr +
 		    offsetof(struct corv_dma_pool, scb[CORV_LDN_HBA])),
 		    CORV_ATTN_SCB | CORV_LDN_HBA);
-		if (err != 0)
+		if (err != 0) {
+			/* Command never submitted; safe to retry */
+			err = EBUSY;
 			continue;
+		}
 
 		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_SCB_OK);
-		if (err == 0 || err == ECANCELED)
+		/*
+		 * Never retry on ETIMEDOUT after submission: the SCB may still
+		 * be active in firmware and produce a delayed HBA completion.
+		 */
+		if (err == 0 || err == ECANCELED || err == ETIMEDOUT)
 			break;
 	}
 	if (err != 0)
@@ -542,6 +549,14 @@ corv_get_pos_info(struct corv_softc *sc)
  * Issue IM_ASSIGN_IMM_CMD (0x040E) to bind or remove (target, lun) -> ldn,
  * and synchronously wait for HBA completion. Caller must hold sc_hba_busy.
  *
+ * Returns:
+ *   0         - Confirmed CORV_ISR_IMM_OK completion
+ *   EBUSY     - Pre-submission failure (CIR remained full; never submitted)
+ *   EIO       - Adapter explicitly rejected command (completion consumed)
+ *   ECANCELED - Concurrent HBA reset superseded this transaction
+ *   ETIMEDOUT - Submitted command timed out without completion (indeterminate
+ *               mapping state; caller must reset HBA before any further ASSIGN)
+ *
  * Bit layout (IBM SCB spec / Linux ibmmca.c):
  *   bits 15:0  = 0x040E (IM_ASSIGN_IMM_CMD)
  *   bits 19:16 = ldn (0..14)
@@ -555,7 +570,7 @@ corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
     int op)
 {
 	uint32_t imm;
-	int err = EIO, retr;
+	int err = EBUSY, retr;
 
 	KASSERT(bus == 0);
 	(void)bus;
@@ -571,11 +586,18 @@ corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
 	for (retr = 0; retr < 3; retr++) {
 		err = corv_issue_cmd(sc, imm,
 		    CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
-		if (err != 0)
+		if (err != 0) {
+			/* Command never submitted; safe to retry */
+			err = EBUSY;
 			continue;
-		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_IMM_OK);
-		if (err == 0 || err == ECANCELED)
-			return err;
+		}
+		/*
+		 * Command has been submitted to LDN 0xF. Return exact polling
+		 * outcome without retrying so a timed-out ASSIGN can never
+		 * stack duplicate commands or let a stale 0xAF validate a
+		 * later mapping.
+		 */
+		return corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_IMM_OK);
 	}
 	return err;
 }
@@ -585,12 +607,14 @@ corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
  * Serializes HBA ASSIGN transactions via sc_hba_busy, reserves the chosen
  * LDN across corv_poll_hba(), and validates sc_reset_gen across lock drops
  * so a concurrent hardware reset discards any stale allocation cleanly.
+ * A post-submission ASSIGN/REMOVE timeout triggers a full HBA reset so a
+ * delayed 0xAF can never validate a subsequent mapping.
  * Returns the allocated LDN with ldn_reserved = true on success, or -1.
  */
 static int
 corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 {
-	int i, lru_idx = -1;
+	int i, lru_idx = -1, err;
 	uint64_t lru_min = UINT64_MAX;
 	uint32_t gen;
 
@@ -645,9 +669,16 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 
 	/* Evict prior mapping before reassigning */
 	if (sc->sc_ldn[lru_idx].ldn_mapped) {
-		if (corv_assign_ldn(sc, lru_idx, 0, 0, 0,
-		    CORV_ASSIGN_REMOVE) != 0) {
-			if (sc->sc_reset_gen == gen) {
+		err = corv_assign_ldn(sc, lru_idx, 0, 0, 0, CORV_ASSIGN_REMOVE);
+		if (err != 0) {
+			if (err == ETIMEDOUT && sc->sc_reset_gen == gen &&
+			    !sc->sc_offline) {
+				aprint_error_dev(sc->sc_dev,
+				    "REMOVE_LDN %d timed out after submission; "
+				    "resetting HBA to resynchronize mappings\n",
+				    lru_idx);
+				corv_hba_reset_locked(sc, CORV_LDN_HBA);
+			} else if (sc->sc_reset_gen == gen) {
 				sc->sc_ldn[lru_idx].ldn_reserved = false;
 				sc->sc_hba_busy = false;
 			}
@@ -658,9 +689,16 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 		sc->sc_ldn[lru_idx].ldn_mapped = false;
 	}
 
-	if (corv_assign_ldn(sc, lru_idx, bus, target, lun,
-	    CORV_ASSIGN_SET) != 0) {
-		if (sc->sc_reset_gen == gen) {
+	err = corv_assign_ldn(sc, lru_idx, bus, target, lun, CORV_ASSIGN_SET);
+	if (err != 0) {
+		if (err == ETIMEDOUT && sc->sc_reset_gen == gen &&
+		    !sc->sc_offline) {
+			aprint_error_dev(sc->sc_dev,
+			    "SET_LDN %d (target %d lun %d) timed out after "
+			    "submission; resetting HBA to resynchronize "
+			    "mappings\n", lru_idx, target, lun);
+			corv_hba_reset_locked(sc, CORV_LDN_HBA);
+		} else if (sc->sc_reset_gen == gen) {
 			sc->sc_ldn[lru_idx].ldn_reserved = false;
 			sc->sc_hba_busy = false;
 		}
@@ -777,9 +815,28 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 		goto fail;
 	}
 
-	if (corv_get_pos_info(sc) != 0)
+	err = corv_get_pos_info(sc);
+	if (err == ETIMEDOUT) {
+		aprint_error_dev(self,
+		    "GET_POS_INFO timed out after submission; resetting HBA\n");
+		err = corv_hw_reset_raw(sc);
+		if (err != 0) {
+			aprint_error_dev(self,
+			    "post-GET_POS_INFO reset failed (%d)\n", err);
+			sc->sc_hba_busy = false;
+			if (!corv_mca_isolate_slot(sc)) {
+				/* Retain DMA pool if hardware cannot be isolated */
+				pool_map_loaded = false;
+				pool_map_created = false;
+				pool_mapped = false;
+				pool_alloc = false;
+			}
+			goto fail;
+		}
+	} else if (err != 0) {
 		aprint_verbose_dev(self,
-		    "GET_POS_INFO failed; using POS defaults\n");
+		    "GET_POS_INFO failed (%d); using POS defaults\n", err);
+	}
 
 	/*
 	 * Enable true 32-bit zero-copy DMA (up to 4 GB, no 16 MB bounce)
@@ -1159,6 +1216,9 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	bool was_aborting;
 	bool abort_succeeded = false;
 
+	if (sc->sc_offline)
+		return 0;
+
 	bsr = corv_read_1(sc, CORV_REG_BSR);
 	if ((bsr & CORV_BSR_INTR_REQ) == 0)
 		return 0;
@@ -1174,9 +1234,6 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 
 	/* Always issue EOI for this LDN */
 	corv_write_1(sc, CORV_REG_ATTN, CORV_ATTN_EOI | ldn);
-
-	if (sc->sc_offline)
-		return 1;
 
 	if (ldn == CORV_LDN_HBA) {
 		sc->sc_hba_event = event;

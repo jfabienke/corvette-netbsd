@@ -145,13 +145,16 @@ scsi_device_command_phase1(scsi_device_t *dev)
 int
 main(void)
 {
-	static scsi_common_t disk_sc;
+	static scsi_common_t disk_sc, disk5_sc;
 	memset(&scsi_devices, 0, sizeof(scsi_devices));
 	memset(g_ram, 0, sizeof(g_ram));
 	scsi_devices[0][4].present = 1;
 	scsi_devices[0][4].sc = &disk_sc;
+	scsi_devices[0][5].present = 1;
+	scsi_devices[0][5].sc = &disk5_sc;
 
 	corvette_t *c = (corvette_t *)corv_init(&corvette_device);
+	corv_mca_write(2, 0x01, c); /* Enable MCA slot (POS2 bit 0) */
 	corv_io_writeb(5, CTRL_RESET, c);
 	corv_io_writeb(5, CTRL_DMA_ENA | CTRL_IRQ_ENA, c);
 	assert(corv_io_readb(6, c) == CORV_LDN_HBA);
@@ -332,7 +335,116 @@ main(void)
 	assert(c->ldn[0].active == 0 && c->active_count == 0);
 	printf("[PASS] E6: Busy LDN rejects second SCB with SEQ_ERR (0xF0) and preserves pending cmd\n");
 
+	/* ---- E7 (R7): Disable POS2 / BCR DMA with pending read -> zero guest memory writes ---- */
+	g_phase1_calls = 0;
+	memset(g_ram + 0x15000, 0x00, 512);
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = ENABLE_RD | 0x0400;
+	scb.buf_addr = 0x15000;
+	scb.buf_len = 512;
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x28; /* READ(10) fills 0x77 if executed */
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(c->callback_timer.active == 1 && c->ldn[0].active == 1);
+
+	/* Clear BCR DMA enable AND POS2 Card Enable */
+	corv_io_writeb(5, 0, c);
+	corv_mca_write(2, 0x00, c);
+	assert(c->callback_timer.active == 0 && c->active_count == 0);
+	assert(c->ldn[0].active == 0 && g_irq_level == 0);
+	/* Even a spurious callback invocation must NOT modify guest RAM or invoke phase1 */
+	corv_timer_callback(c);
+	assert(g_ram[0x15000] == 0x00 && g_ram[0x151ff] == 0x00 && g_phase1_calls == 0);
+
+	/* Re-enable slot & reset; verify BCR DMA=0 alone also prevents DMA execution */
+	corv_mca_write(2, 0x01, c);
+	corv_io_writeb(5, CTRL_RESET, c);
+	corv_io_writeb(5, CTRL_DMA_ENA | CTRL_IRQ_ENA, c);
+	assert(corv_io_readb(6, c) == CORV_LDN_HBA);
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (4u << 20) | (0u << 24), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	corv_io_writeb(5, 0, c); /* BCR DMA disabled while POS2 still enabled */
+	corv_timer_callback(c);
+	assert(g_ram[0x15000] == 0x00 && g_ram[0x151ff] == 0x00 && g_phase1_calls == 0);
+	/* Cleanly abort & re-enable DMA/IRQ for E8/E9 */
+	corv_io_writeb(5, CTRL_DMA_ENA | CTRL_IRQ_ENA, c);
+	corv_io_writel(0, CMD_ABORT, c);
+	corv_io_writeb(4, ATTN_IMM_CMD | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	printf("[PASS] E7 (R7): POS2 disable & BCR DMA=0 halt pending DMA with zero guest RAM writes\n");
+
+	/* ---- E8 (R8a): SET_LDN against active write preserves original target ---- */
+	memset(g_ram + 0x16000, 0x42, 512);
+	memset(disk_sc.temp_buffer, 0x00, 512);
+	memset(disk5_sc.temp_buffer, 0x00, 512);
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = 0x0400; /* WRITE(10) */
+	scb.buf_addr = 0x16000;
+	scb.buf_len = 512;
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x2a;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(c->ldn[0].active == 1);
+
+	/* Attempt to redirect active LDN 0 from target 4 -> target 5 */
+	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (5u << 20), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_FAIL | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->ldn[0].mapped == 1 && c->ldn[0].target == 4);
+
+	/* Complete queued write: must hit target 4, NEVER target 5 */
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	assert(disk_sc.temp_buffer[0] == 0x42 && disk_sc.temp_buffer[511] == 0x42);
+	assert(disk5_sc.temp_buffer[0] == 0x00 && disk5_sc.temp_buffer[511] == 0x00);
+	printf("[PASS] E8 (R8a): SET_LDN against active write rejected; original target 4 preserved\n");
+
+	/* ---- E9 (R8b): REMOVE_LDN against active command preserves mapping until completion ---- */
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = ENABLE_RD | 0x0400;
+	scb.buf_addr = 0x11000;
+	scb.buf_len = 512;
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x28;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(c->ldn[0].active == 1);
+
+	/* REMOVE_LDN (bit 23 = 1) against active LDN 0 must be rejected */
+	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (1u << 23), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_FAIL | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->ldn[0].mapped == 1 && c->ldn[0].target == 4 && c->ldn[0].active == 1);
+
+	/* Pending command completes cleanly, then REMOVE_LDN succeeds */
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (1u << 23), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->ldn[0].mapped == 0);
+	printf("[PASS] E9 (R8b): REMOVE_LDN against active cmd rejected; succeeds after completion\n");
+
 	corv_close(c);
-	printf("ALL 6 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
+	printf("ALL 9 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
 	return 0;
 }

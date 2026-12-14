@@ -131,6 +131,8 @@ typedef struct {
     int        lun;
     int        mapped;
     int        active;
+    int        pending_target;
+    int        pending_lun;
     uint32_t   pending_scb_addr;
     corv_scb_t pending_scb;
     uint8_t    irq_req;
@@ -162,6 +164,9 @@ typedef struct {
 static void
 corv_rethink_irqs(corvette_t *c)
 {
+    if (!(c->pos_regs[2] & 0x01))
+        return;
+
     if (c->status & STATUS_IRQ)
         return;
 
@@ -180,6 +185,8 @@ corv_rethink_irqs(corvette_t *c)
 static void
 corv_raise_irq(corvette_t *c, int ldn, uint8_t event)
 {
+    if (!(c->pos_regs[2] & 0x01))
+        return;
     c->ldn[ldn & 0x0f].irq_req = event;
     corv_rethink_irqs(c);
 }
@@ -187,6 +194,9 @@ corv_raise_irq(corvette_t *c, int ldn, uint8_t event)
 static void
 corv_exec_get_pos_info(corvette_t *c, const corv_scb_t *scb)
 {
+    if (!(c->pos_regs[2] & 0x01) || !(c->basic_ctrl & CTRL_DMA_ENA))
+        return;
+
     corv_pos_info_t pi;
     memset(&pi, 0, sizeof(pi));
 
@@ -229,8 +239,13 @@ corv_calc_payload_len(const corv_scb_t *scb)
 static void
 corv_complete_ldn(corvette_t *c, int ldn)
 {
+    if (!(c->pos_regs[2] & 0x01) || !(c->basic_ctrl & CTRL_DMA_ENA))
+        return;
+
     corv_scb_t *scb = &c->ldn[ldn].pending_scb;
     uint32_t scb_addr = c->ldn[ldn].pending_scb_addr;
+    int target = c->ldn[ldn].pending_target;
+    int lun = c->ldn[ldn].pending_lun;
     corv_tsb_t tsb;
     memset(&tsb, 0, sizeof(tsb));
 
@@ -257,7 +272,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
         return;
     }
 
-    scsi_device_t *dev = &scsi_devices[c->bus][c->ldn[ldn].target];
+    scsi_device_t *dev = &scsi_devices[c->bus][target];
     if (!scsi_device_present(dev)) {
         tsb.cmd_error = 0x10;
         tsb.residual_byte_count = requested;
@@ -270,7 +285,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
     /* Patch assigned LUN into CDB[1] bits 7:5 (matching scsi_spock.c) */
     uint8_t cdb[12];
     memcpy(cdb, scb->u2.cdb, sizeof(cdb));
-    cdb[1] = (uint8_t)((cdb[1] & 0x1f) | ((c->ldn[ldn].lun & 7) << 5));
+    cdb[1] = (uint8_t)((cdb[1] & 0x1f) | ((lun & 7) << 5));
 
     /*
      * Always initialize dev->buffer_length to -1 before phase0 so the SCSI
@@ -353,6 +368,11 @@ corv_timer_callback(void *priv)
 {
     corvette_t *c = (corvette_t *)priv;
 
+    if (!(c->pos_regs[2] & 0x01) || !(c->basic_ctrl & CTRL_DMA_ENA)) {
+        timer_disable(&c->callback_timer);
+        return;
+    }
+
     for (int i = 0; i < CORV_LDN_MAX; i++) {
         if (c->ldn[i].active) {
             corv_complete_ldn(c, i);
@@ -360,8 +380,11 @@ corv_timer_callback(void *priv)
         }
     }
 
-    if (c->active_count > 0)
+    if (c->active_count > 0 && (c->pos_regs[2] & 0x01) &&
+        (c->basic_ctrl & CTRL_DMA_ENA))
         timer_advance_u64(&c->callback_timer, 50 * TIMER_USEC);
+    else
+        timer_disable(&c->callback_timer);
 }
 
 static void
@@ -370,6 +393,9 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
     corv_scb_t scb;
     corv_tsb_t tsb;
     memset(&tsb, 0, sizeof(tsb));
+
+    if (!(c->pos_regs[2] & 0x01) || !(c->basic_ctrl & CTRL_DMA_ENA))
+        return;
 
     dma_bm_read(scb_addr, (uint8_t *)&scb, sizeof(scb), 4);
 
@@ -426,6 +452,8 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
     /* Queue SCB asynchronously so concurrent in-flight SCBs & ABORT work */
     c->ldn[ldn].pending_scb = scb;
     c->ldn[ldn].pending_scb_addr = scb_addr;
+    c->ldn[ldn].pending_target = c->ldn[ldn].target;
+    c->ldn[ldn].pending_lun = c->ldn[ldn].lun;
     c->ldn[ldn].active = 1;
     c->active_count++;
     if (c->active_count == 1)
@@ -475,7 +503,8 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                                 ((c->cir >> 24) & 0x08);
                     int a_rem = (c->cir >> 23) & 0x01;
                     int a_lun = (c->cir >> 24) & 0x07;
-                    if (a_ldn >= CORV_LDN_MAX) {
+                    if (a_ldn >= CORV_LDN_MAX || c->ldn[a_ldn].active) {
+                        /* Reject invalid LDN or SET/REMOVE while command active */
                         corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_FAIL);
                     } else if (a_rem) {
                         c->ldn[a_ldn].mapped = 0;
@@ -495,6 +524,8 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                         c->ldn[ldn].active = 0;
                         if (c->active_count > 0)
                             c->active_count--;
+                        if (c->active_count == 0)
+                            timer_disable(&c->callback_timer);
                     }
                     corv_raise_irq(c, ldn, IRQ_TYPE_IMM_COMPLETE);
                 } else if (cmd == CMD_RESET) {
@@ -511,6 +542,10 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
             if (val & CTRL_RESET) {
                 timer_disable(&c->callback_timer);
                 c->active_count = 0;
+                for (int i = 0; i <= CORV_LDN_MAX; i++) {
+                    c->ldn[i].active = 0;
+                    c->ldn[i].irq_req = IRQ_TYPE_NONE;
+                }
                 c->status = STATUS_BUSY;
                 c->irq_status = 0;
                 picintclevel(1 << c->irq, NULL);
@@ -523,7 +558,19 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                 }
                 c->status = STATUS_CMD_EMPTY | STATUS_IRQ;
                 c->irq_status = CORV_LDN_HBA;
-                if (c->basic_ctrl & CTRL_IRQ_ENA)
+                if ((c->basic_ctrl & CTRL_IRQ_ENA) && (c->pos_regs[2] & 0x01))
+                    picintlevel(1 << c->irq, NULL);
+            } else {
+                if (!(val & CTRL_DMA_ENA))
+                    timer_disable(&c->callback_timer);
+                else if (!(prev & CTRL_DMA_ENA) && c->active_count > 0 &&
+                         (c->pos_regs[2] & 0x01))
+                    timer_set_delay_u64(&c->callback_timer, 50 * TIMER_USEC);
+
+                if (!(val & CTRL_IRQ_ENA))
+                    picintclevel(1 << c->irq, NULL);
+                else if (!(prev & CTRL_IRQ_ENA) && (c->status & STATUS_IRQ) &&
+                         (c->pos_regs[2] & 0x01))
                     picintlevel(1 << c->irq, NULL);
             }
             break;
@@ -596,9 +643,11 @@ corv_mca_write(const uint16_t port, const uint8_t val, void *priv)
     if (idx < 2)
         return;
 
-    if (c->io_base)
+    if (c->io_base) {
         io_removehandler(c->io_base, 8, corv_io_readb, corv_io_readw, corv_io_readl,
                          corv_io_writeb, corv_io_writew, corv_io_writel, c);
+        c->io_base = 0;
+    }
 
     c->pos_regs[idx] = val;
     c->adapter_id    = ((c->pos_regs[3] >> 5) & 0x07) |
@@ -609,6 +658,21 @@ corv_mca_write(const uint16_t port, const uint8_t val, void *priv)
         c->io_base = (uint16_t)(0x3540 + (((c->pos_regs[2] >> 1) & 7) << 3));
         io_sethandler(c->io_base, 8, corv_io_readb, corv_io_readw, corv_io_readl,
                       corv_io_writeb, corv_io_writew, corv_io_writel, c);
+    } else {
+        /*
+         * MCA POS2 bit 0 cleared: card is electrically isolated from the
+         * Micro Channel bus. Halt pending DMA, cancel timer, clear active
+         * commands and pending interrupts, and deassert IRQ line.
+         */
+        timer_disable(&c->callback_timer);
+        c->active_count = 0;
+        for (int i = 0; i <= CORV_LDN_MAX; i++) {
+            c->ldn[i].active = 0;
+            c->ldn[i].irq_req = IRQ_TYPE_NONE;
+        }
+        c->status &= ~STATUS_IRQ;
+        c->irq_status = 0;
+        picintclevel(1 << c->irq, NULL);
     }
 }
 
