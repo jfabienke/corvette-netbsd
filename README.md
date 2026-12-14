@@ -65,15 +65,16 @@ ALL 18 PRODUCTION DRIVER REGRESSION TESTS PASSED.
 [PASS] E9 (R8b): REMOVE_LDN against active cmd rejected; succeeds after completion
 ALL 9 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
 ==> [4/4] Combined production driver <-> emulator integration suite [CC=cc]
-[PASS] I1: Full corv_mca_attach() on live scsi_corvette.c (id=7, 16 targets, irq=14, 32-bit)
+[PASS] I1: Full corv_mca_attach() on live scsi_corvette.c (id=7, 16 targets, irq=14, mca32_bus_dma_tag)
 [PASS] I2: Polled READ CAPACITY(10) via dynamic ASSIGN (256 sectors x 512B)
 [PASS] I3: Interrupt-driven 4 KB WRITE(10) + READ(10) round-trip verified
 [PASS] I4: Wide target 11 (pun[3]=1) + LUN 3 WRITE/READ round-trip verified
-[PASS] I5: Full 65,536-byte 17-segment S/G zero-copy DMA WRITE+READ verified
+[PASS] I5: Full 65,536-byte >16MB unaligned 17-seg S/G DMA WRITE+READ verified
 [PASS] I6: Live emulator CHECK CONDITION -> driver XS_BUSY + SCSI_CHECK (resid=512)
 [PASS] I7: Concurrent 2-byte write serialized by driver; zero erratum traps
 [PASS] I8: Live timeout -> ABORT -> IMM_OK recovery leaves adapter healthy
-ALL 8 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
+[PASS] I9 (R12): Round-robin LDN completion serves target 11 in 1 tick(s) under LDN 0 load
+ALL 9 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
 ==> ALL 4 HOST TEST SUITES PASSED.
 ```
 

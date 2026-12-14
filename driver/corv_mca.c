@@ -844,7 +844,7 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	 * the 24-bit bounce-safe ma->ma_dmat on 16-bit slots or Spock.
 	 */
 	sc->sc_data_dmat = sc->sc_dmat;
-#ifdef __i386__
+#if defined(__i386__) || defined(CORV_SIMULATE_I386)
 	if (sc->sc_is_corvette && sc->sc_is_32bit_slot)
 		sc->sc_data_dmat = &mca32_bus_dma_tag;
 #endif

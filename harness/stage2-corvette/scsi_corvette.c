@@ -154,6 +154,7 @@ typedef struct {
 
     corv_ldn_state_t ldn[CORV_LDN_MAX + 1];
     int              active_count;
+    int              next_ldn;
     pc_timer_t       callback_timer;
 
     /* Fault-injection toggles */
@@ -374,8 +375,10 @@ corv_timer_callback(void *priv)
         return;
     }
 
-    for (int i = 0; i < CORV_LDN_MAX; i++) {
+    for (int n = 0; n < CORV_LDN_MAX; n++) {
+        int i = (c->next_ldn + n) % CORV_LDN_MAX;
         if (c->ldn[i].active) {
+            c->next_ldn = (i + 1) % CORV_LDN_MAX;
             corv_complete_ldn(c, i);
             break;
         }
@@ -695,6 +698,7 @@ corv_reset(void *priv)
     c->irq_state = 0;
     c->basic_ctrl = 0;
     c->active_count = 0;
+    c->next_ldn = 0;
     memset(c->ldn, 0, sizeof(c->ldn));
 }
 

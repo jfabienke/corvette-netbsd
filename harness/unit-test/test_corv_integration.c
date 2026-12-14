@@ -327,6 +327,7 @@ static void scsipi_done(struct scsipi_xfer *xs) {
 #define _DEV_MCA_MCAVAR_H_
 #define _DEV_MCA_MCADEVS_H_
 
+#define CORV_SIMULATE_I386
 #include "../../driver/corv_mca.c"
 
 static void
@@ -366,13 +367,14 @@ main(void)
 	assert(corv_mca_match(NULL, NULL, &ma) == 1);
 	corv_mca_attach(NULL, (device_t)1, &ma);
 	assert(!sc.sc_offline && sc.sc_is_corvette && sc.sc_is_32bit_slot);
+	assert(sc.sc_data_dmat == &mca32_bus_dma_tag);
 	assert(sc.sc_adapter_id == 7 && sc.sc_ntargets == 16 && sc.sc_irq == 14);
 	assert(sc.sc_nbus == 1 && emu_irq_asserted() == 0);
-	printf("[PASS] I1: Full corv_mca_attach() on live scsi_corvette.c (id=7, 16 targets, irq=14, 32-bit)\n");
+	printf("[PASS] I1: Full corv_mca_attach() on live scsi_corvette.c (id=7, 16 targets, irq=14, mca32_bus_dma_tag)\n");
 
-	/* Guest RAM data buffers above control pool */
-	uint8_t *buf_a = emu_ram_base() + 0x20000;
-	uint8_t *buf_b = emu_ram_base() + 0x40000;
+	/* Unaligned guest RAM data buffers above the 16 MB ISA bounce boundary */
+	uint8_t *buf_a = emu_ram_base() + 0x1020800;
+	uint8_t *buf_b = emu_ram_base() + 0x1040800;
 
 	/* ---- I2: Polled READ CAPACITY(10) on target 4, LUN 0 ---- */
 	struct scsipi_periph p4 = { .periph_target = 4, .periph_lun = 0 };
@@ -460,7 +462,7 @@ main(void)
 	assert(memcmp(buf_a, buf_b, 512) == 0);
 	printf("[PASS] I4: Wide target 11 (pun[3]=1) + LUN 3 WRITE/READ round-trip verified\n");
 
-	/* ---- I5: Full 65,536-byte unaligned 17-segment zero-copy S/G DMA ---- */
+	/* ---- I5: Full 65,536-byte unaligned >16MB 17-segment zero-copy S/G DMA ---- */
 	for (i = 0; i < 65536; i++)
 		buf_a[i] = (uint8_t)((i * 13 + 7) & 0xff);
 	memset(buf_b, 0, 65536);
@@ -477,6 +479,11 @@ main(void)
 	xs.datalen = 65536;
 	g_done_count = 0;
 	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(sc.sc_ccbs[0].ccb_dmamap->dm_nsegs == 17);
+	assert((le16toh(sc.sc_pool->scb[0].scb_enable) & CORV_ENA_SG_LIST) != 0);
+	assert(le32toh(sc.sc_pool->scb[0].scb_buf_len) == 17 * sizeof(struct corv_sge));
+	assert(le32toh(sc.sc_pool->sge[0][0].sge_addr) == 0x1020800u);
+	assert(le32toh(sc.sc_pool->sge[0][16].sge_addr) == 0x1030000u);
 	drive_async_completion(&sc);
 	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
 
@@ -485,11 +492,15 @@ main(void)
 	xs.data = buf_b;
 	g_done_count = 0;
 	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(sc.sc_ccbs[0].ccb_dmamap->dm_nsegs == 17);
+	assert((le16toh(sc.sc_pool->scb[0].scb_enable) & CORV_ENA_SG_LIST) != 0);
+	assert(le32toh(sc.sc_pool->scb[0].scb_buf_len) == 17 * sizeof(struct corv_sge));
+	assert(le32toh(sc.sc_pool->sge[0][0].sge_addr) == 0x1040800u);
 	drive_async_completion(&sc);
 	g_force_17seg_sg = false;
 	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
 	assert(memcmp(buf_a, buf_b, 65536) == 0);
-	printf("[PASS] I5: Full 65,536-byte 17-segment S/G zero-copy DMA WRITE+READ verified\n");
+	printf("[PASS] I5: Full 65,536-byte >16MB unaligned 17-seg S/G DMA WRITE+READ verified\n");
 
 	/* ---- I6: Fault-injected CHECK CONDITION maps to XS_BUSY + SCSI_CHECK ---- */
 	emu_set_fault_check_cond(1);
@@ -571,12 +582,51 @@ main(void)
 	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
 	printf("[PASS] I8: Live timeout -> ABORT -> IMM_OK recovery leaves adapter healthy\n");
 
+	/* ---- I9 (R12): Round-robin LDN completion prevents multi-target starvation ---- */
+	struct scsipi_xfer xs_low, xs_high;
+	memset(&xs_low, 0, sizeof(xs_low));
+	xs_low.xs_periph = &p4;
+	xs_low.xs_control = XS_CTL_DATA_IN;
+	xs_low.cmdlen = 10;
+	xs_low.cmd[0] = 0x28;
+	xs_low.cmd[8] = 1;
+	xs_low.data = buf_a;
+	xs_low.datalen = 512;
+
+	memset(&xs_high, 0, sizeof(xs_high));
+	xs_high.xs_periph = &p11;
+	xs_high.xs_control = XS_CTL_DATA_IN;
+	xs_high.cmdlen = 10;
+	xs_high.cmd[0] = 0x28;
+	xs_high.cmd[5] = 1;
+	xs_high.cmd[8] = 1;
+	xs_high.data = buf_b;
+	xs_high.datalen = 512;
+
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_high);
+	assert(sc.sc_ldn[0].ldn_busy && sc.sc_ldn[1].ldn_busy);
+
+	/* Keep replenishing LDN 0 whenever it finishes; LDN 1 must complete within 2 ticks */
+	int ticks = 0;
+	while (sc.sc_ldn[1].ldn_busy && ticks < 4) {
+		drive_async_completion(&sc);
+		ticks++;
+		if (!sc.sc_ldn[0].ldn_busy && sc.sc_ldn[1].ldn_busy)
+			corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	}
+	assert(!sc.sc_ldn[1].ldn_busy && ticks <= 2 && xs_high.error == XS_NOERROR);
+	if (sc.sc_ldn[0].ldn_busy)
+		drive_async_completion(&sc);
+	assert(!sc.sc_ldn[0].ldn_busy && emu_irq_asserted() == 0);
+	printf("[PASS] I9 (R12): Round-robin LDN completion serves target 11 in %d tick(s) under LDN 0 load\n", ticks);
+
 	/* Cleanup allocated stub DMA maps */
 	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
 	for (i = 0; i < CORV_LDN_MAX; i++)
 		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
 	emu_close();
 
-	printf("ALL 8 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	printf("ALL 9 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
 	return 0;
 }

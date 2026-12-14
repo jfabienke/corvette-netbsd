@@ -21,7 +21,7 @@
 #define DEVICE_MCA		0x01
 #define TIMER_USEC		1ULL
 
-#define SIM_RAM_SIZE		(512 * 1024)
+#define SIM_RAM_SIZE		(18 * 1024 * 1024)
 #define SIM_DISK_SECTORS	256
 #define SIM_SECTOR_SIZE		512
 
@@ -62,7 +62,7 @@ typedef struct {
 static scsi_device_t scsi_devices[2][16];
 static scsi_common_t g_disk4;
 static scsi_common_t g_disk11;
-static uint8_t g_sim_ram[SIM_RAM_SIZE];
+static uint8_t *g_sim_ram;
 static int g_irq_level;
 
 static void pclog(const char *fmt, ...) { (void)fmt; }
@@ -110,12 +110,12 @@ static void timer_advance_u64(pc_timer_t *t, uint64_t d) { (void)d; t->active = 
 
 static void dma_bm_read(uint32_t addr, uint8_t *buf, uint32_t len, int sz) {
 	(void)sz;
-	assert((uint64_t)addr + len <= SIM_RAM_SIZE);
+	assert(g_sim_ram != NULL && (uint64_t)addr + len <= SIM_RAM_SIZE);
 	memcpy(buf, g_sim_ram + addr, len);
 }
 static void dma_bm_write(uint32_t addr, const uint8_t *buf, uint32_t len, int sz) {
 	(void)sz;
-	assert((uint64_t)addr + len <= SIM_RAM_SIZE);
+	assert(g_sim_ram != NULL && (uint64_t)addr + len <= SIM_RAM_SIZE);
 	memcpy(g_sim_ram + addr, buf, len);
 }
 
@@ -219,10 +219,15 @@ emu_init(void)
 		corv_close(g_corv);
 		g_corv = NULL;
 	}
+	if (g_sim_ram == NULL) {
+		g_sim_ram = calloc(1, SIM_RAM_SIZE);
+		assert(g_sim_ram != NULL);
+	} else {
+		memset(g_sim_ram, 0, SIM_RAM_SIZE);
+	}
 	memset(&scsi_devices, 0, sizeof(scsi_devices));
 	memset(&g_disk4, 0, sizeof(g_disk4));
 	memset(&g_disk11, 0, sizeof(g_disk11));
-	memset(g_sim_ram, 0, sizeof(g_sim_ram));
 	g_irq_level = 0;
 
 	scsi_devices[0][4].present = 1;
@@ -242,6 +247,8 @@ emu_close(void)
 		corv_close(g_corv);
 		g_corv = NULL;
 	}
+	free(g_sim_ram);
+	g_sim_ram = NULL;
 }
 
 uint8_t emu_io_read1(uint16_t reg) {
