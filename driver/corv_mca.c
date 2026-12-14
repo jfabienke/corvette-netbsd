@@ -17,6 +17,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/kernel.h>
 #include <sys/buf.h>
 #include <sys/bus.h>
+#include <sys/callout.h>
 #include <sys/endian.h>
 #include <sys/intr.h>
 #include <sys/mutex.h>
@@ -36,9 +37,13 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #define CORV_MAX_XFER		(64 * 1024)
 #define CORV_CMD_TIMEOUT_US	500000
 
+struct corv_softc;
+
 struct corv_ccb {
+	struct corv_softc	*ccb_sc;
 	struct scsipi_xfer	*ccb_xs;
 	bus_dmamap_t		 ccb_dmamap;
+	callout_t		 ccb_timeout;
 	int			 ccb_ldn;
 	int			 ccb_flags;
 #define CORV_CCB_ACTIVE		0x01
@@ -99,6 +104,7 @@ static int	corv_mca_match(device_t, cfdata_t, void *);
 static void	corv_mca_attach(device_t, device_t, void *);
 static int	corv_intr(void *);
 static int	corv_intr_locked(struct corv_softc *, uint8_t *);
+static void	corv_timeout(void *);
 static void	corv_scsipi_request(struct scsipi_channel *,
 		    scsipi_adapter_req_t, void *);
 static void	corv_minphys(struct buf *);
@@ -138,9 +144,9 @@ corv_mca_match(device_t parent, cfdata_t match, void *aux)
 	struct mca_attach_args *ma = aux;
 
 	switch (ma->ma_id) {
-	case CORV_MCA_ID_CORVETTE:
-	case CORV_MCA_ID_SPOCK_CACHE:
-	case CORV_MCA_ID_SPOCK:
+	case MCA_PRODUCT_IBM_SCSI2_FW:
+	case MCA_PRODUCT_IBM_SCSI_CACHE:
+	case MCA_PRODUCT_IBM_SCSI:
 		return 1;
 	default:
 		return 0;
@@ -404,7 +410,9 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 			aprint_error_dev(self, "cannot create CCB DMA map %d\n", i);
 			return;
 		}
+		sc->sc_ccbs[i].ccb_sc = sc;
 		sc->sc_ccbs[i].ccb_ldn = i;
+		callout_init(&sc->sc_ccbs[i].ccb_timeout, CALLOUT_MPSAFE);
 	}
 
 	/* Hardware reset, enable DMA (interrupts off while polling GET_POS_INFO) */
@@ -615,6 +623,10 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 				scsipi_done(xs);
 				return;
 			}
+		} else {
+			callout_reset(&ccb->ccb_timeout,
+			    mstohz(uimax(xs->timeout, 1000)),
+			    corv_timeout, ccb);
 		}
 
 		mutex_exit(&sc->sc_lock);
@@ -654,6 +666,7 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 
 	ccb = sc->sc_ldn[ldn].ldn_ccb;
+	callout_stop(&ccb->ccb_timeout);
 	xs = ccb->ccb_xs;
 	tsb = &sc->sc_pool->tsb[ldn];
 
@@ -721,4 +734,45 @@ corv_intr(void *arg)
 	rv = corv_intr_locked(sc, NULL);
 	mutex_exit(&sc->sc_lock);
 	return rv;
+}
+
+static void
+corv_timeout(void *arg)
+{
+	struct corv_ccb *ccb = arg;
+	struct corv_softc *sc = ccb->ccb_sc;
+	struct scsipi_xfer *xs;
+	int ldn = ccb->ccb_ldn;
+
+	mutex_enter(&sc->sc_lock);
+	if ((ccb->ccb_flags & CORV_CCB_ACTIVE) == 0 ||
+	    !sc->sc_ldn[ldn].ldn_busy || sc->sc_ldn[ldn].ldn_ccb != ccb) {
+		mutex_exit(&sc->sc_lock);
+		return;
+	}
+
+	aprint_error_dev(sc->sc_dev,
+	    "command timeout on ldn %d (bus %d target %d lun %d), aborting\n",
+	    ldn, sc->sc_ldn[ldn].ldn_bus, sc->sc_ldn[ldn].ldn_target,
+	    sc->sc_ldn[ldn].ldn_lun);
+
+	/* Issue Immediate Abort (0x040F) on the timed-out LDN */
+	(void)corv_issue_cmd(sc, CORV_IMM_ABORT,
+	    CORV_ATTN_IMM_CMD | (uint8_t)ldn);
+
+	xs = ccb->ccb_xs;
+	if (xs->datalen > 0)
+		bus_dmamap_unload(sc->sc_dmat, ccb->ccb_dmamap);
+
+	sc->sc_ldn[ldn].ldn_busy = false;
+	sc->sc_ldn[ldn].ldn_ccb = NULL;
+	sc->sc_active_count--;
+	if (ccb->ccb_flags & CORV_CCB_SMALL_WRITE)
+		sc->sc_erratum_barrier = false;
+	ccb->ccb_flags = 0;
+
+	mutex_exit(&sc->sc_lock);
+
+	xs->error = XS_TIMEOUT;
+	scsipi_done(xs);
 }
