@@ -6,6 +6,7 @@
  */
 #include <assert.h>
 #include <errno.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -50,7 +51,6 @@
 #define le32toh(x) ((uint32_t)(x))
 #endif
 
-static inline unsigned int uimin(unsigned int a, unsigned int b) { return a < b ? a : b; }
 static inline unsigned int uimax(unsigned int a, unsigned int b) { return a > b ? a : b; }
 static inline int mstohz(int ms) { return ms; }
 
@@ -166,13 +166,20 @@ static struct {
 	int done_count;
 	struct scsipi_xfer *last_done_xs;
 	bool fail_hw_reset;
+	bool fail_pos_isolate;
 	bool fail_remove_ldn;
 	bool auto_imm_ack;
+	bool auto_scb_ok_once;
 	bool force_callout_expired;
+	int pos2;
+	int panic_count;
 	void (*on_scsipi_done)(struct scsipi_xfer *);
 	int assign_remove_count;
 	int assign_set_count;
 } g_hw;
+
+static bool g_panic_armed;
+static jmp_buf g_panic_jmp;
 
 static void
 hw_push_isr(uint8_t isr)
@@ -186,10 +193,31 @@ hw_reset_state(void)
 {
 	memset(&g_hw, 0, sizeof(g_hw));
 	g_hw.bsr = 0x04; /* CORV_BSR_CMD_EMPTY */
+	g_hw.pos2 = 0x01; /* Card enabled (POS2 bit 0) */
+	g_panic_armed = false;
 }
 
 static void *g_dev_priv;
 static void *device_private(device_t d) { (void)d; return g_dev_priv; }
+static const char *device_xname(device_t d) { (void)d; return "corv0"; }
+static void __attribute__((noreturn)) panic(const char *fmt, ...) {
+	(void)fmt;
+	g_hw.panic_count++;
+	if (g_panic_armed) {
+		g_panic_armed = false;
+		longjmp(g_panic_jmp, 1);
+	}
+	abort();
+}
+static int mca_conf_read(mca_chipset_tag_t mc, int slot, int reg) {
+	(void)mc; (void)slot;
+	return (reg == 2) ? g_hw.pos2 : 0;
+}
+static void mca_conf_write(mca_chipset_tag_t mc, int slot, int reg, int data) {
+	(void)mc; (void)slot;
+	if (reg == 2 && !g_hw.fail_pos_isolate)
+		g_hw.pos2 = data & 0xff;
+}
 static void mutex_init(kmutex_t *m, int t, int ipl) { (void)t; (void)ipl; m->locked = 0; }
 static void mutex_destroy(kmutex_t *m) { (void)m; }
 static void mutex_enter(kmutex_t *m) { m->locked++; }
@@ -280,6 +308,9 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 						hw_push_isr(0xa0 | 0x0f);
 				}
 			}
+		} else if (req == 0x40 && g_hw.auto_scb_ok_once) {
+			g_hw.auto_scb_ok_once = false;
+			hw_push_isr((uint8_t)(0x10 | (val & 0x0f)));
 		}
 	}
 }
@@ -405,6 +436,16 @@ trigger_reset_during_done(struct scsipi_xfer *xs)
 	mutex_exit(&g_reset_hook_sc->sc_lock);
 }
 
+static struct scsipi_xfer *g_reuse_xs;
+static void
+resubmit_same_ldn_during_done(struct scsipi_xfer *xs)
+{
+	(void)xs;
+	g_hw.on_scsipi_done = NULL;
+	corv_scsipi_request(&g_reset_hook_sc->sc_chan[0],
+	    ADAPTER_REQ_RUN_XFER, g_reuse_xs);
+}
+
 int
 main(void)
 {
@@ -419,10 +460,11 @@ main(void)
 	(void)_cf_match_corv_mca;
 	(void)_cf_attach_corv_mca;
 
-	/* ---- T1 (C1): Failed hardware reset retains DMA & takes adapter offline ---- */
+	/* ---- T1 (C1): Failed hardware reset + unconfirmed POS2 retains DMA ---- */
 	hw_reset_state();
 	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
 	g_hw.fail_hw_reset = true;
+	g_hw.fail_pos_isolate = true;
 	g_hw.auto_imm_ack = true;
 	memset(&xs, 0, sizeof(xs));
 	xs.xs_periph = &periph;
@@ -466,6 +508,7 @@ main(void)
 	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
 	g_hw.auto_imm_ack = true;
 	g_hw.fail_hw_reset = true; /* Make escalation unmistakably observable */
+	g_hw.fail_pos_isolate = true;
 	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
 	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
 	hw_push_isr(CORV_ISR_CMD_ERR | 0);
@@ -584,6 +627,97 @@ main(void)
 	assert(g_hw.assign_set_count == 18 && g_hw.assign_remove_count == 3);
 	printf("[PASS] T9: Production corv_alloc_ldn() 18-device LRU eviction (18 SET, 3 REMOVE)\n");
 
-	printf("ALL 9 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T10a (R1a): Polled failed reset + POS2 isolation safely completes xs ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	g_hw.fail_hw_reset = true;
+	g_hw.fail_pos_isolate = false; /* MCA POS2 slot disable succeeds */
+	struct scsipi_xfer xs_poll = xs;
+	xs_poll.xs_control = XS_CTL_DATA_IN | XS_CTL_POLL;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_poll);
+	assert(sc.sc_offline && g_hw.bcr == 0);
+	assert((g_hw.pos2 & CORV_POS2_ENABLE) == 0);
+	assert(g_hw.unload_count == 1 && g_hw.done_count == 1);
+	assert(xs_poll.error == XS_DRIVER_STUFFUP && g_hw.panic_count == 0);
+	assert(!sc.sc_ldn[0].ldn_busy && !ccb_maps[0].loaded);
+	printf("[PASS] T10a (R1): Polled failed reset isolated via MCA POS2 -> offline, DMA unloaded, done\n");
+
+	/* ---- T10b (R1b): Polled failed reset + failed POS2 isolation -> explicit panic ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	g_hw.fail_hw_reset = true;
+	g_hw.fail_pos_isolate = true; /* Isolation unconfirmed -> cannot unload or return */
+	xs_poll = xs;
+	xs_poll.xs_control = XS_CTL_DATA_IN | XS_CTL_POLL;
+	g_panic_armed = true;
+	if (setjmp(g_panic_jmp) == 0) {
+		corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_poll);
+		assert(!"expected explicit terminal panic on unisolated polled DMA failure");
+	}
+	assert(g_hw.panic_count == 1);
+	assert(sc.sc_offline && g_hw.bcr == 0);
+	assert(g_hw.unload_count == 0 && g_hw.done_count == 0);
+	assert(sc.sc_ldn[0].ldn_busy && ccb_maps[0].loaded);
+	assert(sc.sc_lock.locked == 0);
+	printf("[PASS] T10b (R1): Unisolated polled reset failure retains DMA and halts via explicit panic\n");
+
+	/* ---- T11 (R2a): SCB completes during abort, ack lost -> bounded timer escalates ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_ldn[0].ldn_abort_ack_pending && !sc.sc_ldn[0].ldn_busy);
+	assert(sc.sc_ccbs[0].ccb_armed && sc.sc_ccbs[0].ccb_timeout.pending);
+	/* Lost IMM_OK: bounded timer expires and escalates to HBA reset */
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(sc.sc_reset_gen == 1 && !sc.sc_offline);
+	assert(!sc.sc_ldn[0].ldn_abort_ack_pending);
+	mutex_enter(&sc.sc_lock);
+	int recovered_ldn = corv_alloc_ldn(&sc, 0, 4, 0);
+	assert(recovered_ldn >= 0);
+	sc.sc_ldn[recovered_ldn].ldn_reserved = false;
+	mutex_exit(&sc.sc_lock);
+	printf("[PASS] T11 (R2): Missing delayed ABORT ack escalates via bounded timer and recovers LDN\n");
+
+	/* ---- T12 (R2b): HW_FAIL while awaiting delayed ABORT ack triggers reset ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_ldn[0].ldn_abort_ack_pending && sc.sc_ccbs[0].ccb_timeout.pending);
+	hw_push_isr(CORV_ISR_HW_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_reset_gen == 1 && !sc.sc_ldn[0].ldn_abort_ack_pending);
+	assert(!sc.sc_ccbs[0].ccb_timeout.pending);
+	printf("[PASS] T12 (R2): HW_FAIL during ldn_abort_ack_pending escalates to HBA reset\n");
+
+	/* ---- T13: LDN reused while previous polled loop unwinds leaves new request active ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	g_hw.auto_scb_ok_once = true;
+	struct scsipi_xfer xs_new = xs;
+	xs_new.xs_control = XS_CTL_DATA_IN; /* Async request reusing LDN 0 */
+	g_reset_hook_sc = &sc;
+	g_reuse_xs = &xs_new;
+	g_hw.on_scsipi_done = resubmit_same_ldn_during_done;
+	xs_poll = xs;
+	xs_poll.xs_control = XS_CTL_DATA_IN | XS_CTL_POLL;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_poll);
+	assert(xs_poll.error == XS_NOERROR && g_hw.done_count == 1);
+	assert(sc.sc_ldn[0].ldn_busy && sc.sc_ccbs[0].ccb_xs == &xs_new);
+	assert(ccb_maps[0].loaded && (sc.sc_ccbs[0].ccb_flags & CORV_CCB_ABORTING) == 0);
+	assert(sc.sc_reset_gen == 0 && g_hw.panic_count == 0);
+	printf("[PASS] T13: LDN reused during polled scsipi_done() leaves new request untouched\n");
+
+	printf("ALL 14 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

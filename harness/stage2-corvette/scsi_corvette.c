@@ -61,6 +61,7 @@
 #define IRQ_TYPE_HW_FAILURE     0x70
 #define IRQ_TYPE_IMM_COMPLETE   0xa0
 #define IRQ_TYPE_CMD_FAIL       0xc0
+#define IRQ_TYPE_SEQ_ERR        0xf0
 
 #pragma pack(push, 1)
 typedef struct {
@@ -272,11 +273,12 @@ corv_complete_ldn(corvette_t *c, int ldn)
     cdb[1] = (uint8_t)((cdb[1] & 0x1f) | ((c->ldn[ldn].lun & 7) << 5));
 
     /*
-     * Initialize dev->buffer_length before phase0 (matching upstream
-     * scsi_spock.c) so previous commands' lengths never truncate subsequent
-     * transfers.
+     * Always initialize dev->buffer_length to -1 before phase0 so the SCSI
+     * device reports its true required transfer length (preventing 86Box's
+     * scsi_disk_set_buf_len() from silently clamping DATA OUT down to a
+     * short host buffer when SUPPRESS_SHORT is clear).
      */
-    dev->buffer_length = (scb->enable & 0x0400) ? -1 : (int32_t)requested;
+    dev->buffer_length = -1;
     scsi_device_identify(dev, cdb[1] >> 5);
     scsi_device_command_phase0(dev, cdb);
 
@@ -381,6 +383,15 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
         if (scb.tsb_addr)
             dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
         corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
+        return;
+    }
+
+    if (c->ldn[ldn].active) {
+        tsb.cmd_error = 0x13; /* command sequence error: LDN already busy */
+        tsb.last_scb_addr = scb_addr;
+        if (scb.tsb_addr)
+            dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+        corv_raise_irq(c, ldn, IRQ_TYPE_SEQ_ERR);
         return;
     }
 

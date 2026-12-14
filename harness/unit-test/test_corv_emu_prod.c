@@ -271,7 +271,68 @@ main(void)
 	corv_io_writeb(4, ATTN_EOI | 0, c);
 	printf("[PASS] E4 (C2): Production emulator sequences pending 0x10 then delayed 0xA0\n");
 
+	/* ---- E5 (R3): Short DATA OUT WITHOUT SUPPRESS_SHORT never commits ---- */
+	g_phase1_calls = 0;
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = 0x0000; /* WRITE, SUPPRESS_SHORT CLEAR */
+	scb.buf_addr = 0x12000;
+	scb.buf_len = 256; /* Host supplies 256B for 512B WRITE(10) */
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x2a; /* WRITE(10) */
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_FAIL | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	memcpy(&tsb, g_ram + 0x2000, sizeof(tsb));
+	assert(g_phase1_calls == 0);
+	assert(tsb.cmd_error == 0x22 && tsb.residual_byte_count == 256);
+	printf("[PASS] E5 (R3): Short DATA OUT without SUPPRESS_SHORT rejected without phase1 commit\n");
+
+	/* ---- E6: Busy LDN receiving a second SCB preserves original pending command ---- */
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = ENABLE_RD | 0x0400;
+	scb.buf_addr = 0x11000;
+	scb.buf_len = 512;
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x28; /* READ(10) */
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(c->ldn[0].active == 1 && c->active_count == 1);
+
+	/* Second SCB submitted to busy LDN 0 must fail with IRQ_TYPE_SEQ_ERR */
+	corv_scb_t scb2;
+	memset(&scb2, 0, sizeof(scb2));
+	scb2.command = CMD_SEND_OTHER_SCSI;
+	scb2.enable = 0x0400;
+	scb2.buf_addr = 0x12000;
+	scb2.buf_len = 512;
+	scb2.tsb_addr = 0x2100;
+	scb2.u2.cdb[0] = 0x2a; /* WRITE(10) */
+	memcpy(g_ram + 0x180, &scb2, sizeof(scb2));
+	corv_io_writel(0, 0x180, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SEQ_ERR | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	memcpy(&tsb, g_ram + 0x2100, sizeof(tsb));
+	assert(tsb.cmd_error == 0x13 && tsb.last_scb_addr == 0x180);
+	assert(c->ldn[0].active == 1 && c->active_count == 1);
+	assert(c->ldn[0].pending_scb_addr == 0x100 && c->ldn[0].pending_scb.u2.cdb[0] == 0x28);
+
+	/* Original pending READ(10) still completes cleanly */
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	memcpy(&tsb, g_ram + 0x2000, sizeof(tsb));
+	assert(tsb.last_scb_addr == 0x100 && tsb.residual_byte_count == 0);
+	assert(c->ldn[0].active == 0 && c->active_count == 0);
+	printf("[PASS] E6: Busy LDN rejects second SCB with SEQ_ERR (0xF0) and preserves pending cmd\n");
+
 	corv_close(c);
-	printf("ALL 4 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
+	printf("ALL 6 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
 	return 0;
 }

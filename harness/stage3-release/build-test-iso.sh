@@ -1,42 +1,107 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a bootable NetBSD/i386 test ISO containing GENERIC_CORVETTE
+# Build and verify a bootable NetBSD/i386 test ISO containing GENERIC_CORVETTE
 # (with options MCAVERBOSE, SCSIDEBUG, DDB, VGA + serial console)
 # for community hardware testing on PS/2 Model 90/95 and PC Server 500.
+#
+# Unlike NetBSD's upstream distrib/i386/cdroms/Makefile.cdrom (which packages
+# netbsd-GENERIC.gz), this script explicitly stages the newly linked
+# GENERIC_CORVETTE/netbsd kernel into the ISO root and verifies it byte-for-byte.
 
 ROOT="${CORV_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 SRC="$ROOT/refs/netbsd-src"
 OBJ="$ROOT/build/obj-i386"
 TOOLS="$ROOT/build/tools-i386"
 KERNEL="$OBJ/sys/arch/i386/compile/GENERIC_CORVETTE/netbsd"
+BOOTXX="$OBJ/sys/arch/i386/stand/cdboot/bootxx_cd9660"
+BOOTLOADER="$OBJ/sys/arch/i386/stand/boot/biosboot/boot"
+STAGE="${CORV_ISO_STAGE:-$ROOT/build/iso-stage-full}"
 OUT="$ROOT/build/netbsd-corvette-i386.iso"
-IMG_DIR="$OBJ/releasedir/images"
+MAKEFS="$TOOLS/bin/nbmakefs"
+NM="$TOOLS/bin/i486--netbsdelf-nm"
+NPROC="${NPROC:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
 
 if [ ! -d "$SRC" ]; then
     echo "Error: NetBSD source tree not found at $SRC" >&2
     exit 1
 fi
 
-echo "==> Building GENERIC_CORVETTE and NetBSD/i386 ISO image..."
-mkdir -p "$IMG_DIR"
-rm -f "$IMG_DIR"/NetBSD-*-i386.iso
-
-cd "$SRC"
-./build.sh -U -u -m i386 -j "$(nproc)" \
-    -O "$OBJ" -T "$TOOLS" \
-    kernel=GENERIC_CORVETTE iso-image
+echo "==> Building GENERIC_CORVETTE kernel..."
+(
+    cd "$SRC"
+    ./build.sh -U -u -m i386 -j "$NPROC" \
+        -O "$OBJ" -T "$TOOLS" \
+        -V MKCTF=no \
+        kernel=GENERIC_CORVETTE
+)
 
 if [ ! -f "$KERNEL" ]; then
     echo "Error: expected kernel not produced at $KERNEL" >&2
     exit 1
 fi
 
-ISO_BUILT="$(find "$IMG_DIR" -maxdepth 1 -name 'NetBSD-*-i386.iso' | head -n 1 || true)"
-if [ -z "$ISO_BUILT" ] || [ ! -f "$ISO_BUILT" ]; then
-    echo "Error: iso-image did not produce a NetBSD-*-i386.iso in $IMG_DIR" >&2
+if [ -x "$NM" ]; then
+    if ! "$NM" "$KERNEL" | grep -E ' [Tt] corv_mca_attach$' >/dev/null; then
+        echo "Error: $KERNEL is missing corv_mca_attach symbol!" >&2
+        exit 1
+    fi
+fi
+
+if [ ! -x "$MAKEFS" ]; then
+    echo "Error: nbmakefs not found at $MAKEFS (build NetBSD tools first)" >&2
     exit 1
 fi
 
-cp "$ISO_BUILT" "$OUT"
-echo "==> Created: $OUT"
+if [ ! -f "$BOOTXX" ]; then
+    echo "Error: bootxx_cd9660 not found at $BOOTXX" >&2
+    exit 1
+fi
+
+mkdir -p "$STAGE"
+if [ ! -f "$STAGE/boot" ]; then
+    if [ -f "$BOOTLOADER" ]; then
+        cp "$BOOTLOADER" "$STAGE/boot"
+    else
+        echo "Error: NetBSD /boot bootloader not found in $STAGE or $BOOTLOADER" >&2
+        exit 1
+    fi
+fi
+
+if [ ! -f "$STAGE/boot.cfg" ]; then
+    cat > "$STAGE/boot.cfg" <<'EOF'
+banner=NetBSD/i386 IBM Corvette (0x8EFC) Live Test ISO
+menu=Boot GENERIC_CORVETTE (Serial com0 9600):consdev com0;boot netbsd -v
+menu=Boot GENERIC_CORVETTE (VGA console):consdev pc;boot netbsd -v
+menu=Boot GENERIC_CORVETTE (Single-user + DDB):consdev pc;boot netbsd -sv
+default=1
+timeout=3
+EOF
+fi
+
+echo "==> Staging GENERIC_CORVETTE kernel into $STAGE/netbsd..."
+cp "$KERNEL" "$STAGE/netbsd"
+
+echo "==> Packaging bootable ISO with nbmakefs..."
+rm -f "$OUT"
+"$MAKEFS" -t cd9660 \
+    -o "rockridge,bootimage=i386;${BOOTXX},no-emul-boot" \
+    "$OUT" "$STAGE"
+
+echo "==> Verifying packaged ISO kernel matches $KERNEL byte-for-byte..."
+if command -v bsdtar >/dev/null 2>&1; then
+    if ! bsdtar -xOf "$OUT" netbsd | cmp -s - "$KERNEL"; then
+        echo "Error: packaged ISO /netbsd does not match $KERNEL!" >&2
+        exit 1
+    fi
+elif command -v isoinfo >/dev/null 2>&1; then
+    if ! isoinfo -R -i "$OUT" -x /netbsd | cmp -s - "$KERNEL"; then
+        echo "Error: packaged ISO /netbsd does not match $KERNEL!" >&2
+        exit 1
+    fi
+else
+    echo "Error: neither bsdtar nor isoinfo is available to verify $OUT" >&2
+    exit 1
+fi
+
+echo "==> Verified & Created: $OUT ($(du -h "$OUT" | cut -f1))"

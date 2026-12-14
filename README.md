@@ -10,7 +10,7 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 - **True 32-bit zero-copy bus-master DMA**: Adds `mca32_bus_dma_tag` (zero bounce copies up to 4 GB on 32-bit MCA slots confirmed via `GET_POS_INFO`, with automatic 24-bit fallback on 16-bit slots / Spock) and 32 scatter-gather (`IM_POINTER_TO_LIST`) segments per LDN so even unaligned 64 KB `MAXPHYS` transfers map directly with zero copies.
 - **Full read/write with erratum mitigation**: Full scatter-gather DMA read/write support with automatic serialization of 1-, 2-, and 3-byte writes to prevent the Corvette concurrent short-write hardware erratum (paired with an assertion trap in `scsi_corvette.c`).
 - **Dynamic 15-LDN LRU mapping**: Maps up to 16 Wide targets × 8 LUNs on the verified primary channel (`channel 0`, with channel-1 intentionally deferred until dual-bus addressing is verified on real hardware) across the adapter's 15 target LDNs (`0x0–0xE`), issuing `IM_ASSIGN_IMM_CMD` (`0x040E`) with proper `REMOVE_LDN` (bit 23) eviction, Wide `pun[3]` (bit 27) encoding, and `sc_reset_gen` serialization across lock drops.
-- **Safe timeout, abort & offline recovery**: Per-CCB `callout_t` timers with `ldn_draining` race protection, strict `IM_ABORT_IMM_CMD` (`0x040F`) event validation (`ldn_abort_ack_pending` late-ack guard), and `HW_RESET` escalation that takes the adapter offline (`BCR = 0`, DMA retained) if quiescence cannot be confirmed.
+- **Safe timeout, abort & offline recovery**: Per-CCB `callout_t` timers with `ldn_draining` race protection, strict `IM_ABORT_IMM_CMD` (`0x040F`) event validation with a bounded delayed-ack timer (`ldn_abort_ack_pending`), per-command `ccb_seq` tokens protecting polled loops against LDN reuse, and `HW_RESET` + MCA `POS2` slot-isolation escalation (halting via explicit `panic()` if DMA isolation cannot be confirmed during `XS_CTL_POLL`).
 - **Big-endian `rs6000` portability**: Strictly little-endian wire structures (`htole16`/`htole32`/`le16toh`/`le32toh`) across `corv_scb`, `corv_sge`, `corv_tsb`, and `corv_pos_info`, with a dedicated `GENERIC_CORVETTE_RS6000` kernel config.
 
 ## Workspace Layout
@@ -27,13 +27,13 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 
 ### 1. Self-Contained Host Regression Suites (`./harness/unit-test/run-tests.sh`)
 
-Compiles and executes both the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror -O2` (zero external `refs/` required):
+Compiles and executes the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
 
 ```text
 $ ./harness/unit-test/run-tests.sh
-==> [1/3] Wire-protocol & erratum suite (test_corv_protocol.c)
+==> [1/3] Wire-protocol & erratum suite (test_corv_protocol.c) [CC=cc]
 ALL 12 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
-==> [2/3] Production NetBSD driver regression suite (driver/corv_mca.c)
+==> [2/3] Production NetBSD driver regression suite (driver/corv_mca.c) [CC=cc]
 [PASS] T1 (C1): Failed HW reset takes adapter offline, retains DMA, bcr=0
 [PASS] T2 (C1b): Post-reset REMOVE_LDN failure takes adapter offline (bcr=0)
 [PASS] T3 (C2a): CMD_ERR during abort escalates to reset without premature unload
@@ -43,13 +43,20 @@ ALL 12 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
 [PASS] T7: Oversized 16B CDB rejected; SCSI_CHECK -> XS_BUSY (resid=128)
 [PASS] T8: Production callout drain blocks reuse & short-xfer resid=256 preserved
 [PASS] T9: Production corv_alloc_ldn() 18-device LRU eviction (18 SET, 3 REMOVE)
-ALL 9 PRODUCTION DRIVER REGRESSION TESTS PASSED.
-==> [3/3] Production 86Box emulator regression suite (scsi_corvette.c)
+[PASS] T10a (R1): Polled failed reset isolated via MCA POS2 -> offline, DMA unloaded, done
+[PASS] T10b (R1): Unisolated polled reset failure retains DMA and halts via explicit panic
+[PASS] T11 (R2): Missing delayed ABORT ack escalates via bounded timer and recovers LDN
+[PASS] T12 (R2): HW_FAIL during ldn_abort_ack_pending escalates to HBA reset
+[PASS] T13: LDN reused during polled scsipi_done() leaves new request untouched
+ALL 14 PRODUCTION DRIVER REGRESSION TESTS PASSED.
+==> [3/3] Production 86Box emulator regression suite (scsi_corvette.c) [CC=cc]
 [PASS] E1 (H1a): READ CAPACITY (8B) -> READ(10) (512B) transfers full 512B (resid=0)
 [PASS] E2 (H2): 64 KB S/G BUSY reports payload residual=65536 (not 136)
 [PASS] E3 (H1b): Short DATA OUT (256B < 512B) rejected without phase1 commit
 [PASS] E4 (C2): Production emulator sequences pending 0x10 then delayed 0xA0
-ALL 4 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
+[PASS] E5 (R3): Short DATA OUT without SUPPRESS_SHORT rejected without phase1 commit
+[PASS] E6: Busy LDN rejects second SCB with SEQ_ERR (0xF0) and preserves pending cmd
+ALL 6 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
 ==> ALL HOST TEST SUITES PASSED.
 ```
 

@@ -48,6 +48,7 @@ struct corv_ccb {
 	bool			 ccb_armed;
 	int			 ccb_ldn;
 	int			 ccb_flags;
+	uint64_t		 ccb_seq;	/* Monotonic command token */
 #define CORV_CCB_ACTIVE		0x01
 #define CORV_CCB_SMALL_WRITE	0x02
 #define CORV_CCB_ABORTING	0x04
@@ -82,6 +83,8 @@ struct corv_softc {
 	bus_space_handle_t	 sc_ioh;
 	bus_dma_tag_t		 sc_dmat;	/* control pool DMA tag */
 	bus_dma_tag_t		 sc_data_dmat;	/* 32-bit zero-copy data tag */
+	mca_chipset_tag_t	 sc_mc;		/* MCA chipset for POS isolation */
+	int			 sc_slot;	/* MCA slot number (0..7) */
 	void			*sc_ih;
 	kmutex_t		 sc_lock;
 
@@ -108,6 +111,7 @@ struct corv_softc {
 	bool			 sc_resetting;
 	bool			 sc_offline;	/* Recovery failed; DMA halted */
 	uint32_t		 sc_reset_gen;	/* Bumped on every HBA reset */
+	uint64_t		 sc_cmd_seq;	/* Monotonic CCB token */
 
 	/* HBA (LDN 0xF) serialized synchronous command completion state */
 	bool			 sc_hba_busy;
@@ -290,11 +294,34 @@ corv_cancel_callout_locked(struct corv_softc *sc, struct corv_ccb *ccb)
 }
 
 /*
+ * Attempt MCA slot-level card disable via POS Register 2 bit 0 (Card Enable).
+ * Returns true only if POS2 readback confirms bit 0 is cleared (bus-master
+ * DMA and I/O decode electrically isolated from the Micro Channel bus).
+ */
+static bool
+corv_mca_isolate_slot(struct corv_softc *sc)
+{
+	int pos2;
+
+	if (sc->sc_slot < 0 || sc->sc_slot > 7)
+		return false;
+
+	pos2 = mca_conf_read(sc->sc_mc, sc->sc_slot, 2);
+	mca_conf_write(sc->sc_mc, sc->sc_slot, 2, pos2 & ~CORV_POS2_ENABLE);
+	pos2 = mca_conf_read(sc->sc_mc, sc->sc_slot, 2);
+	return (pos2 & CORV_POS2_ENABLE) == 0;
+}
+
+/*
  * Escalation path when an LDN abort fails or times out: hard-reset the HBA
  * so all DMA ceases before unloading any in-flight DMA mappings or completing
- * transfers. If hardware reset fails, mark the adapter offline with DMA
- * disabled and retain all outstanding DMA mappings so NetBSD cannot reuse
- * memory the stuck adapter may still access. Must be called with sc_lock held.
+ * transfers. If hardware reset fails, attempt MCA POS2 slot isolation:
+ *  - If POS2 readback confirms slot disable, take the adapter offline and
+ *    safely unload DMA & complete outstanding transfers with error.
+ *  - If hardware isolation cannot be verified, take the adapter offline with
+ *    BCR=0 and retain all outstanding DMA mappings so NetBSD cannot reuse
+ *    memory the stuck adapter may still access.
+ * Must be called with sc_lock held.
  */
 static void
 corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
@@ -303,6 +330,7 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 	int done_err[CORV_LDN_MAX];
 	int ndone = 0, i, err;
 	bool remove_failed = false;
+	bool isolated_offline = false;
 
 	if (sc->sc_resetting || sc->sc_offline)
 		return;
@@ -320,24 +348,35 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 	 */
 	err = corv_hw_reset_raw(sc);
 	if (err != 0) {
-		aprint_error_dev(sc->sc_dev,
-		    "hardware reset failed (%d); taking adapter offline and "
-		    "retaining DMA ownership\n", err);
 		corv_write_1(sc, CORV_REG_BCR, 0);
-		for (i = 0; i < CORV_LDN_MAX; i++) {
-			if (sc->sc_ldn[i].ldn_busy &&
-			    sc->sc_ldn[i].ldn_ccb != NULL)
-				corv_cancel_callout_locked(sc,
-				    sc->sc_ldn[i].ldn_ccb);
-			sc->sc_ldn[i].ldn_reserved = false;
+		if (corv_mca_isolate_slot(sc)) {
+			aprint_error_dev(sc->sc_dev,
+			    "hardware reset failed (%d); isolated MCA slot %d "
+			    "via POS2 and taking adapter offline\n",
+			    err, sc->sc_slot + 1);
+			isolated_offline = true;
+		} else {
+			aprint_error_dev(sc->sc_dev,
+			    "hardware reset failed (%d) and MCA slot isolation "
+			    "unconfirmed; taking adapter offline and retaining "
+			    "DMA ownership\n", err);
+			for (i = 0; i < CORV_LDN_MAX; i++) {
+				if ((sc->sc_ldn[i].ldn_busy &&
+				     sc->sc_ldn[i].ldn_ccb != NULL) ||
+				    sc->sc_ldn[i].ldn_abort_ack_pending)
+					corv_cancel_callout_locked(sc,
+					    &sc->sc_ccbs[i]);
+				sc->sc_ldn[i].ldn_reserved = false;
+				sc->sc_ldn[i].ldn_abort_ack_pending = false;
+			}
+			sc->sc_offline = true;
+			sc->sc_hba_busy = false;
+			sc->sc_resetting = false;
+			return;
 		}
-		sc->sc_offline = true;
-		sc->sc_hba_busy = false;
-		sc->sc_resetting = false;
-		return;
 	}
 
-	/* 2. Hardware DMA is quiesced: collect and tear down in-flight CCBs */
+	/* 2. Hardware DMA is quiesced/isolated: tear down in-flight CCBs */
 	for (i = 0; i < CORV_LDN_MAX; i++) {
 		if (sc->sc_ldn[i].ldn_busy && sc->sc_ldn[i].ldn_ccb != NULL) {
 			struct corv_ccb *ccb = sc->sc_ldn[i].ldn_ccb;
@@ -357,15 +396,21 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 			}
 
 			done_xs[ndone] = xs;
-			done_err[ndone] = (i == timedout_ldn ||
-			    (ccb->ccb_flags & CORV_CCB_ABORTING)) ?
-			    XS_TIMEOUT : XS_RESET;
+			if (isolated_offline)
+				done_err[ndone] = XS_DRIVER_STUFFUP;
+			else
+				done_err[ndone] = (i == timedout_ldn ||
+				    (ccb->ccb_flags & CORV_CCB_ABORTING)) ?
+				    XS_TIMEOUT : XS_RESET;
 			ndone++;
 
 			ccb->ccb_xs = NULL;
 			ccb->ccb_flags = 0;
+			ccb->ccb_seq = 0;
 			sc->sc_ldn[i].ldn_busy = false;
 			sc->sc_ldn[i].ldn_ccb = NULL;
+		} else if (sc->sc_ldn[i].ldn_abort_ack_pending) {
+			corv_cancel_callout_locked(sc, &sc->sc_ccbs[i]);
 		}
 		sc->sc_ldn[i].ldn_mapped = false;
 		sc->sc_ldn[i].ldn_reserved = false;
@@ -375,23 +420,28 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 	sc->sc_active_count = 0;
 	sc->sc_erratum_barrier = false;
 
-	/* 3. Clear firmware default LDNs (0..14); take offline if any fails */
-	for (i = 0; i < CORV_LDN_MAX; i++) {
-		if (corv_assign_ldn(sc, i, 0, 0, 0, CORV_ASSIGN_REMOVE) != 0) {
-			aprint_error_dev(sc->sc_dev,
-			    "post-reset REMOVE_LDN %d failed; taking adapter "
-			    "offline\n", i);
-			remove_failed = true;
-			break;
-		}
-	}
-
-	if (remove_failed) {
-		corv_write_1(sc, CORV_REG_BCR, 0);
+	if (isolated_offline) {
 		sc->sc_offline = true;
 	} else {
-		corv_write_1(sc, CORV_REG_BCR,
-		    CORV_BCR_ENABLE_DMA | CORV_BCR_ENABLE_INTR);
+		/* 3. Clear default LDNs (0..14); take offline if any fails */
+		for (i = 0; i < CORV_LDN_MAX; i++) {
+			if (corv_assign_ldn(sc, i, 0, 0, 0,
+			    CORV_ASSIGN_REMOVE) != 0) {
+				aprint_error_dev(sc->sc_dev,
+				    "post-reset REMOVE_LDN %d failed; taking "
+				    "adapter offline\n", i);
+				remove_failed = true;
+				break;
+			}
+		}
+
+		if (remove_failed) {
+			corv_write_1(sc, CORV_REG_BCR, 0);
+			sc->sc_offline = true;
+		} else {
+			corv_write_1(sc, CORV_REG_BCR,
+			    CORV_BCR_ENABLE_DMA | CORV_BCR_ENABLE_INTR);
+		}
 	}
 
 	sc->sc_hba_busy = false;
@@ -643,6 +693,8 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	sc->sc_iot = ma->ma_iot;
 	sc->sc_dmat = ma->ma_dmat;
 	sc->sc_data_dmat = ma->ma_dmat;
+	sc->sc_mc = ma->ma_mc;
+	sc->sc_slot = ma->ma_slot;
 	sc->sc_mca_id = ma->ma_id;
 	sc->sc_is_corvette = (ma->ma_id == MCA_PRODUCT_IBM_SCSI2_FW);
 	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_BIO);
@@ -917,10 +969,12 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 			return;
 		}
 
+		uint64_t cmd_seq = ++sc->sc_cmd_seq;
 		ccb = &sc->sc_ccbs[ldn];
 		ccb->ccb_xs = xs;
 		ccb->ccb_flags = CORV_CCB_ACTIVE |
 		    (small_write ? CORV_CCB_SMALL_WRITE : 0);
+		ccb->ccb_seq = cmd_seq;
 
 		scb = &sc->sc_pool->scb[ldn];
 		memset(scb, 0, sizeof(*scb));
@@ -950,6 +1004,7 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 			if (err != 0) {
 				ccb->ccb_xs = NULL;
 				ccb->ccb_flags = 0;
+				ccb->ccb_seq = 0;
 				sc->sc_ldn[ldn].ldn_reserved = false;
 				mutex_exit(&sc->sc_lock);
 				xs->error = XS_DRIVER_STUFFUP;
@@ -1012,6 +1067,7 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 				    ccb->ccb_dmamap);
 			ccb->ccb_xs = NULL;
 			ccb->ccb_flags = 0;
+			ccb->ccb_seq = 0;
 			mutex_exit(&sc->sc_lock);
 			xs->error = XS_DRIVER_STUFFUP;
 			scsipi_done(xs);
@@ -1022,35 +1078,59 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 			int timeout = uimax(xs->timeout, 1000) * 1000;
 			uint8_t done_ldn;
 
-			while (timeout-- > 0 && sc->sc_ldn[ldn].ldn_busy &&
-			    !sc->sc_offline) {
+			while (timeout-- > 0 && !sc->sc_offline &&
+			    sc->sc_ldn[ldn].ldn_busy &&
+			    ccb->ccb_seq == cmd_seq) {
 				if (corv_intr_locked(sc, &done_ldn) &&
 				    done_ldn == (uint8_t)ldn &&
-				    !sc->sc_ldn[ldn].ldn_busy)
+				    (!sc->sc_ldn[ldn].ldn_busy ||
+				     ccb->ccb_seq != cmd_seq))
 					break;
 				delay(1);
 			}
-			if (sc->sc_ldn[ldn].ldn_busy && !sc->sc_offline) {
+			if (!sc->sc_offline && sc->sc_ldn[ldn].ldn_busy &&
+			    ccb->ccb_seq == cmd_seq) {
 				int abort_wait = 500000;
+				uint32_t abort_gen = sc->sc_reset_gen;
 
 				ccb->ccb_flags |= CORV_CCB_ABORTING;
 				if (corv_issue_cmd(sc, CORV_IMM_ABORT,
 				    CORV_ATTN_IMM_CMD | (uint8_t)ldn) == 0) {
 					while (abort_wait-- > 0 &&
-					    (sc->sc_ldn[ldn].ldn_busy ||
-					     sc->sc_ldn[ldn].ldn_abort_ack_pending) &&
-					    !sc->sc_offline) {
+					    !sc->sc_offline &&
+					    sc->sc_reset_gen == abort_gen &&
+					    ((sc->sc_ldn[ldn].ldn_busy &&
+					      ccb->ccb_seq == cmd_seq) ||
+					     sc->sc_ldn[ldn].ldn_abort_ack_pending)) {
 						(void)corv_intr_locked(sc,
 						    NULL);
 						delay(1);
 					}
 				}
 				/*
-				 * If abort was not acknowledged, escalate to
-				 * hardware reset BEFORE releasing DMA maps.
+				 * If abort or delayed abort ack did not arrive,
+				 * escalate to hardware reset BEFORE releasing
+				 * DMA maps or returning the LDN to service.
 				 */
-				if (sc->sc_ldn[ldn].ldn_busy && !sc->sc_offline)
+				if (!sc->sc_offline &&
+				    sc->sc_reset_gen == abort_gen &&
+				    ((sc->sc_ldn[ldn].ldn_busy &&
+				      ccb->ccb_seq == cmd_seq) ||
+				     sc->sc_ldn[ldn].ldn_abort_ack_pending))
 					corv_hba_reset_locked(sc, ldn);
+			}
+			if (sc->sc_ldn[ldn].ldn_busy &&
+			    ccb->ccb_seq == cmd_seq) {
+				/*
+				 * Hardware reset and MCA POS2 slot isolation
+				 * both failed: DMA quiescence is unconfirmed,
+				 * so we cannot safely complete xs, nor can a
+				 * polled request return without XS_STS_DONE.
+				 */
+				mutex_exit(&sc->sc_lock);
+				panic("%s: unrecoverable DMA isolation failure "
+				    "during polled I/O",
+				    device_xname(sc->sc_dev));
 			}
 		} else {
 			ccb->ccb_armed = true;
@@ -1109,10 +1189,20 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 
 	/*
 	 * Consume delayed ABORT acknowledgement for an LDN whose original SCB
-	 * completed right before ABORT reached the adapter.
+	 * completed right before ABORT reached the adapter. Accept only the
+	 * expected IMM_OK; any other event (e.g. HW_FAIL, CMD_ERR) escalates
+	 * to hardware reset.
 	 */
 	if (sc->sc_ldn[ldn].ldn_abort_ack_pending && !sc->sc_ldn[ldn].ldn_busy) {
-		sc->sc_ldn[ldn].ldn_abort_ack_pending = false;
+		if (event == CORV_ISR_IMM_OK) {
+			corv_cancel_callout_locked(sc, &sc->sc_ccbs[ldn]);
+			sc->sc_ldn[ldn].ldn_abort_ack_pending = false;
+			return 1;
+		}
+		aprint_error_dev(sc->sc_dev,
+		    "unexpected event 0x%02x while awaiting delayed abort ack "
+		    "on ldn %u; escalating to reset\n", event, ldn);
+		corv_hba_reset_locked(sc, ldn);
 		return 1;
 	}
 
@@ -1127,9 +1217,9 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	 * - Non-aborting target LDNs only ever execute SCBs; ignore stray
 	 *   or late IMM_OK (0xA0) without disturbing the active SCB.
 	 * - Aborting LDNs accept IMM_OK (abort acknowledged) or SCB_OK/RETRY
-	 *   (original SCB finished right before ABORT, so hold LDN until the
-	 *   delayed ABORT ack arrives). Any error event during ABORT fails
-	 *   abort recovery and escalates to hardware reset.
+	 *   (original SCB finished right before ABORT, so hold LDN under a
+	 *   bounded timer until the delayed ABORT ack arrives). Any error
+	 *   event during ABORT fails abort recovery and escalates to reset.
 	 */
 	if (!was_aborting) {
 		if (event == CORV_ISR_IMM_OK)
@@ -1171,6 +1261,19 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 		sc->sc_erratum_barrier = false;
 	ccb->ccb_xs = NULL;
 	ccb->ccb_flags = 0;
+	ccb->ccb_seq = 0;
+
+	/*
+	 * Arm a bounded recovery timer when awaiting a delayed ABORT ack.
+	 * If the previous callout is still draining, corv_timeout() will arm
+	 * this timer as soon as the drain completes.
+	 */
+	if (sc->sc_ldn[ldn].ldn_abort_ack_pending &&
+	    !sc->sc_ldn[ldn].ldn_draining) {
+		ccb->ccb_armed = true;
+		callout_reset(&ccb->ccb_timeout,
+		    mstohz(CORV_ABORT_TIMEOUT_MS), corv_timeout, ccb);
+	}
 
 	resid = le32toh(tsb->tsb_residual);
 	if (resid > (uint32_t)xs->datalen)
@@ -1248,6 +1351,23 @@ corv_timeout(void *arg)
 	/* Stale callout that raced with completion: release LDN drain lock */
 	if (sc->sc_ldn[ldn].ldn_draining) {
 		sc->sc_ldn[ldn].ldn_draining = false;
+		if (!sc->sc_offline && !sc->sc_ldn[ldn].ldn_busy &&
+		    sc->sc_ldn[ldn].ldn_abort_ack_pending) {
+			ccb->ccb_armed = true;
+			callout_reset(&ccb->ccb_timeout,
+			    mstohz(CORV_ABORT_TIMEOUT_MS), corv_timeout, ccb);
+		}
+		mutex_exit(&sc->sc_lock);
+		return;
+	}
+
+	/* Bounded wait for delayed ABORT acknowledgement expired */
+	if (!sc->sc_offline && !sc->sc_ldn[ldn].ldn_busy &&
+	    sc->sc_ldn[ldn].ldn_abort_ack_pending) {
+		aprint_error_dev(sc->sc_dev,
+		    "delayed abort ack timed out on ldn %d; escalating to "
+		    "reset\n", ldn);
+		corv_hba_reset_locked(sc, ldn);
 		mutex_exit(&sc->sc_lock);
 		return;
 	}
