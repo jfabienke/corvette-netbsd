@@ -170,7 +170,8 @@ hw_write_attn(struct mock_corvette *hw, uint8_t val)
 
 		if (scb.scb_enable & CORV_ENA_SG_LIST) {
 			uint32_t n_sge = scb.scb_buf_len / sizeof(struct corv_sge);
-			struct corv_sge sge[16];
+			struct corv_sge sge[32];
+			assert(n_sge <= 32);
 			memcpy(sge, hw->ram + scb.scb_buf_addr,
 			    n_sge * sizeof(struct corv_sge));
 			for (uint32_t i = 0; i < n_sge; i++) {
@@ -278,11 +279,12 @@ main(void)
 	hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
 	printf("[PASS] 5. Self-ID (target 7) assignment rejected with CMD_FAIL\n");
 
-	/* 6. Scatter-gather Long SCB DMA read */
-	struct corv_sge sge[2] = {
-		{ .sge_addr = 0x4000, .sge_len = 512 },
-		{ .sge_addr = 0x5000, .sge_len = 512 },
-	};
+	/* 6. Scatter-gather Long SCB DMA read (17 segs = unaligned 64KB MAXPHYS) */
+	struct corv_sge sge[17];
+	for (int i = 0; i < 17; i++) {
+		sge[i].sge_addr = (uint32_t)(0x4000 + i * 256);
+		sge[i].sge_len = 256;
+	}
 	memcpy(hw.ram + 0x3000, sge, sizeof(sge));
 	memset(&scb, 0, sizeof(scb));
 	scb.scb_cmd = CORV_CMD_OTHER_SCSI;
@@ -296,8 +298,9 @@ main(void)
 	hw_write_attn(&hw, CORV_ATTN_LONG_SCB | 0);
 	assert(hw.isr == (CORV_ISR_SCB_OK | 0));
 	hw_write_attn(&hw, CORV_ATTN_EOI | 0);
-	assert(hw.ram[0x4000] == 0xa0 && hw.ram[0x5000] == 0xa1);
-	printf("[PASS] 6. Long SCB (0x241F) + 2-segment Scatter-Gather DMA\n");
+	for (int i = 0; i < 17; i++)
+		assert(hw.ram[0x4000 + i * 256] == (uint8_t)(0xa0 + i));
+	printf("[PASS] 6. Long SCB (0x241F) + 17-segment zero-copy Scatter-Gather DMA\n");
 
 	/* 7. 1/2/3-byte concurrent write erratum trap vs. serialized write */
 	memset(&scb, 0, sizeof(scb));

@@ -36,12 +36,12 @@
   3. Process completion / error (sync DMA maps, inspect `im_tsb`, call `scsipi_done(xs)`).
   4. **Always** write `IM_EOI | ldn` to `Attention (+4)` before returning `1`.
 
-### 2.4 32-Bit DMA & Endianness
-- Use `bus_dmamap_create()` with `BUS_DMA_ALLOCNOW` for:
-  - Control pool (SCB + TSB + S/G list arrays) allocated via `bus_dmamem_alloc` / `bus_dmamem_map`.
-  - Per-CCB data `bus_dmamap_t` (supporting up to 16+ S/G segments via `IM_POINTER_TO_LIST`).
-- Always `bus_dmamap_sync()` (`PREWRITE`/`PREREAD` before submission, `POSTWRITE`/`POSTREAD` on completion).
-- Convert every multi-byte field in `im_scb`, `im_sge`, `im_tsb`, and `im_pos_info` with `htole*`/`le*toh`.
+### 2.4 True 32-Bit Zero-Copy DMA & Endianness
+- NetBSD/i386's default `mca_bus_dma_tag` bounces transfers above 16 MB for legacy 16-bit (24-bit address) MCA cards. We add a 32-bit `mca32_bus_dma_tag` (`_bounce_thresh = 0` on standard i386, `4 GB` under PAE) in `sys/arch/i386/mca/mca_machdep.c`.
+- During `corv_mca_attach()`, once `IM_GET_POS_INFO` confirms a **32-bit MCA slot** (`(connector_size & 0xF000) == 0`) on a Corvette (`0x8EFC`), all 15 per-LDN data `ccb_dmamap`s bind to `mca32_bus_dma_tag` for **zero-copy DMA** across the full 32-bit physical address space (falling back to 24-bit bounce-safe `ma->ma_dmat` on 16-bit slots or Spock).
+- Pre-allocate `CORV_MAX_SG = 32` scatter-gather entries per LDN (`>= 17` 4 KB pages for unaligned 64 KB `MAXPHYS` transfers) via `IM_POINTER_TO_LIST`, eliminating S/G coalescing copies.
+- Control pool (SCB + TSB + S/G lists + 256-byte `pos_buf`) is allocated via `bus_dmamem_alloc` / `bus_dmamem_map(..., BUS_DMA_COHERENT)`.
+- Always `bus_dmamap_sync()` (`PREWRITE`/`PREREAD` before submission, `POSTWRITE`/`POSTREAD` on completion) and convert every multi-byte field in `corv_scb`, `corv_sge`, `corv_tsb`, and `corv_pos_info` with `htole*`/`le*toh`.
 
 ### 2.5 1/2/3-Byte Concurrent Write Erratum Mitigation
 - If a write transfer (`XS_CTL_DATA_OUT`) has `0 < xs->datalen < 4`:

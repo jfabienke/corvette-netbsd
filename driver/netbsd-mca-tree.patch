@@ -1,3 +1,43 @@
+diff --git a/sys/arch/i386/include/mca_machdep.h b/sys/arch/i386/include/mca_machdep.h
+index 79b6e9636..e9a82dc5d 100644
+--- a/sys/arch/i386/include/mca_machdep.h
++++ b/sys/arch/i386/include/mca_machdep.h
+@@ -38,6 +38,7 @@
+  */
+ 
+ extern struct x86_bus_dma_tag mca_bus_dma_tag;
++extern struct x86_bus_dma_tag mca32_bus_dma_tag;
+ 
+ /* set to 1 if MCA bus is detected */
+ extern int MCA_system;
+diff --git a/sys/arch/i386/mca/mca_machdep.c b/sys/arch/i386/mca/mca_machdep.c
+index 82dd1b1ac..c9fd3dc36 100644
+--- a/sys/arch/i386/mca/mca_machdep.c
++++ b/sys/arch/i386/mca/mca_machdep.c
+@@ -108,6 +108,23 @@ struct x86_bus_dma_tag mca_bus_dma_tag = {
+ 	._may_bounce		= NULL,
+ };
+ 
++/*
++ * 32-bit MCA bus-master DMA tag (zero-copy up to 4 GB on 32-bit MCA slots).
++ */
++struct x86_bus_dma_tag mca32_bus_dma_tag = {
++	._tag_needs_free	= 0,
++#if defined(_LP64) || defined(PAE)
++	._bounce_thresh		= 0x100000000ULL,
++	._bounce_alloc_lo	= MCA_DMA_BOUNCE_THRESHOLD,
++	._bounce_alloc_hi	= 0x100000000ULL,
++#else
++	._bounce_thresh		= 0,
++	._bounce_alloc_lo	= 0,
++	._bounce_alloc_hi	= 0,
++#endif
++	._may_bounce		= NULL,
++};
++
+ /* Updated in mca_busprobe() if appropriate. */
+ int MCA_system = 0;
+ 
 diff --git a/sys/dev/mca/files.mca b/sys/dev/mca/files.mca
 index 15ccea33d..37e8f9788 100644
 --- a/sys/dev/mca/files.mca

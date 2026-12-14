@@ -7,7 +7,8 @@ Development workspace for a NetBSD-current (`i386`, endian-clean for `rs6000`) M
 Compared to minimal early bring-up prototypes (such as polled, read-only, single-target / 8-target / 1-LUN drivers like `ibmsc0`), `driver/corv_mca.c` and the Stage 2 86Box `harness/stage2-corvette/scsi_corvette.c` emulator already implement:
 
 - **Interrupt-driven + polled I/O**: Shared `IST_LEVEL` MCA interrupts with `BSR_BUSY` synchronization and `IM_EOI` (`0xE0`), plus full `XS_CTL_POLL` polled completion for early boot / crash dumps.
-- **Full read/write with erratum mitigation**: Full scatter-gather (`IM_POINTER_TO_LIST`) DMA read/write support with automatic serialization of 1-, 2-, and 3-byte writes to prevent the Corvette concurrent short-write hardware erratum (paired with an assertion trap in `scsi_corvette.c`).
+- **True 32-bit zero-copy bus-master DMA**: Adds `mca32_bus_dma_tag` (zero bounce copies up to 4 GB on 32-bit MCA slots confirmed via `GET_POS_INFO`, with automatic 24-bit fallback on 16-bit slots / Spock) and 32 scatter-gather (`IM_POINTER_TO_LIST`) segments per LDN so even unaligned 64 KB `MAXPHYS` transfers map directly with zero copies.
+- **Full read/write with erratum mitigation**: Full scatter-gather DMA read/write support with automatic serialization of 1-, 2-, and 3-byte writes to prevent the Corvette concurrent short-write hardware erratum (paired with an assertion trap in `scsi_corvette.c`).
 - **Dynamic 15-LDN LRU mapping**: Maps up to 16-target Wide / Dual-Bus (`Separate` vs. `Combined` via `GET_POS_INFO` / extended `POS4B`) × 8 LUNs across the adapter's 15 target LDNs (`0x0–0xE`), issuing `IM_ASSIGN_IMM_CMD` (`0x040E`) with proper `REMOVE_LDN` (bit 23) eviction and Wide `pun[3]` (bit 27) encoding.
 - **Per-CCB timeout & abort recovery**: `callout_t` per-command timers with `IM_ABORT_IMM_CMD` (`0x040F`) recovery and clean DMA/LDN teardown.
 - **Big-endian `rs6000` portability**: Strictly little-endian wire structures (`htole16`/`htole32`/`le16toh`/`le32toh`) across `corv_scb`, `corv_sge`, `corv_tsb`, and `corv_pos_info`, with a dedicated `GENERIC_CORVETTE_RS6000` kernel config.
@@ -15,7 +16,7 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 ## Workspace Layout
 
 - `docs/` — Hardware architecture, SCB/register programming specification, errata, and driver design (`SPEC.md`, `DRIVER_DESIGN.md`).
-- `driver/` — NetBSD `sys/dev/mca/` driver sources (`corvreg.h`, `corv_mca.c`), `corv(4)` manpage, `GENERIC_CORVETTE` / `GENERIC_CORVETTE_RS6000` configs, and `netbsd-mca-tree.patch`.
+- `driver/` — NetBSD `sys/dev/mca/` driver sources (`corvreg.h`, `corv_mca.c`), `corv(4)` manpage, `GENERIC_CORVETTE` / `GENERIC_CORVETTE_RS6000` configs, and `netbsd-mca-tree.patch` (including `mca32_bus_dma_tag`).
 - `harness/` — Stage 1 (`stage1-spock/`), Stage 2 (`stage2-corvette/`), Stage 3 (`stage3-release/`), and host-side protocol tests (`unit-test/test_corv_protocol.c`).
 - `refs/` — Upstream reference clones/snapshots (ignored by git):
   - `refs/netbsd-src/` — NetBSD-current source tree (`NetBSD/src`)
@@ -33,7 +34,7 @@ $ gcc -Wall -Wextra -Werror -O2 harness/unit-test/test_corv_protocol.c -o build/
 [PASS] 3. GET_POS_INFO (id=0x8efc, pos4b=0x08, puns=16, buses=2)
 [PASS] 4. Wide ASSIGN (targets 0..15, bit 27 pun[3], bit 23 REMOVE clean)
 [PASS] 5. Self-ID (target 7) assignment rejected with CMD_FAIL
-[PASS] 6. Long SCB (0x241F) + 2-segment Scatter-Gather DMA
+[PASS] 6. Long SCB (0x241F) + 17-segment zero-copy Scatter-Gather DMA
 [PASS] 7. 1/2/3-byte concurrent write erratum trap & serialization
 [PASS] 8. Fault injection: SCSI_CHECK (0x02) & SCSI_BUSY (0x08) TSB
 ALL 8 CORVETTE PROTOCOL & ERRATUM TESTS PASSED.

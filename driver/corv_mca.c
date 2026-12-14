@@ -33,7 +33,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <dev/mca/corvreg.h>
 
 #define CORV_MAX_BUS		2
-#define CORV_MAX_SG		16
+#define CORV_MAX_SG		32	/* >= 17 segs for unaligned 64KB MAXPHYS */
 #define CORV_MAX_XFER		(64 * 1024)
 #define CORV_CMD_TIMEOUT_US	500000
 
@@ -74,12 +74,14 @@ struct corv_softc {
 	device_t		 sc_dev;
 	bus_space_tag_t		 sc_iot;
 	bus_space_handle_t	 sc_ioh;
-	bus_dma_tag_t		 sc_dmat;
+	bus_dma_tag_t		 sc_dmat;	/* control pool DMA tag */
+	bus_dma_tag_t		 sc_data_dmat;	/* 32-bit zero-copy data tag */
 	void			*sc_ih;
 	kmutex_t		 sc_lock;
 
 	uint16_t		 sc_mca_id;
 	bool			 sc_is_corvette;
+	bool			 sc_is_32bit_slot;
 	int			 sc_nbus;
 	int			 sc_ntargets;
 	int			 sc_adapter_id;
@@ -273,6 +275,8 @@ corv_get_pos_info(struct corv_softc *sc)
 	bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0, sizeof(*sc->sc_pool),
 	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 
+	sc->sc_is_32bit_slot = ((le16toh(pi->connector_size) & 0xf000) == 0);
+
 	if (pi->int_level == 11 || pi->int_level == 14)
 		sc->sc_irq = pi->int_level;
 	if (sc->sc_is_corvette) {
@@ -296,7 +300,7 @@ corv_get_pos_info(struct corv_softc *sc)
 	    "ldns=%u buses=%u conn=%u-bit\n",
 	    le16toh(pi->pos_id), pi->int_level, pi->pos_4b, pi->num_puns,
 	    pi->num_luns, pi->num_ldns, le16toh(pi->num_bus),
-	    (le16toh(pi->connector_size) & 0xf000) ? 16 : 32);
+	    sc->sc_is_32bit_slot ? 32 : 16);
 #endif
 	return 0;
 }
@@ -466,18 +470,6 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	memset(sc->sc_pool, 0, sizeof(*sc->sc_pool));
 	sc->sc_pool_paddr = sc->sc_pool_map->dm_segs[0].ds_addr;
 
-	for (i = 0; i < CORV_LDN_MAX; i++) {
-		if (bus_dmamap_create(sc->sc_dmat, CORV_MAX_XFER, CORV_MAX_SG,
-		    CORV_MAX_XFER, 0, BUS_DMA_NOWAIT | BUS_DMA_ALLOCNOW,
-		    &sc->sc_ccbs[i].ccb_dmamap) != 0) {
-			aprint_error_dev(self, "cannot create CCB DMA map %d\n", i);
-			return;
-		}
-		sc->sc_ccbs[i].ccb_sc = sc;
-		sc->sc_ccbs[i].ccb_ldn = i;
-		callout_init(&sc->sc_ccbs[i].ccb_timeout, CALLOUT_MPSAFE);
-	}
-
 	/*
 	 * Hardware reset, enable DMA (interrupts off while draining reset
 	 * completion, querying GET_POS_INFO, and clearing default LDNs).
@@ -491,6 +483,33 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	if (corv_get_pos_info(sc) != 0)
 		aprint_verbose_dev(self,
 		    "GET_POS_INFO failed; using POS defaults\n");
+
+	/*
+	 * Enable true 32-bit zero-copy DMA (up to 4 GB, no 16 MB bounce)
+	 * on Corvette cards installed in a 32-bit MCA slot; fall back to
+	 * the 24-bit bounce-safe ma->ma_dmat on 16-bit slots or Spock.
+	 */
+	sc->sc_data_dmat = sc->sc_dmat;
+#ifdef __i386__
+	if (sc->sc_is_corvette && sc->sc_is_32bit_slot)
+		sc->sc_data_dmat = &mca32_bus_dma_tag;
+#endif
+	aprint_normal_dev(self, "%s DMA (%d S/G segments)\n",
+	    (sc->sc_data_dmat != sc->sc_dmat) ?
+	    "32-bit zero-copy" : "24-bit bounce-safe", CORV_MAX_SG);
+
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		if (bus_dmamap_create(sc->sc_data_dmat, CORV_MAX_XFER,
+		    CORV_MAX_SG, CORV_MAX_XFER, 0,
+		    BUS_DMA_NOWAIT | BUS_DMA_ALLOCNOW,
+		    &sc->sc_ccbs[i].ccb_dmamap) != 0) {
+			aprint_error_dev(self, "cannot create CCB DMA map %d\n", i);
+			return;
+		}
+		sc->sc_ccbs[i].ccb_sc = sc;
+		sc->sc_ccbs[i].ccb_ldn = i;
+		callout_init(&sc->sc_ccbs[i].ccb_timeout, CALLOUT_MPSAFE);
+	}
 
 	/* Clear default firmware LDN mappings (0..14) before dynamic use */
 	for (i = 0; i < CORV_LDN_MAX; i++)
@@ -609,7 +628,7 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 		    offsetof(struct corv_dma_pool, tsb[ldn])));
 
 		if (xs->datalen > 0) {
-			err = bus_dmamap_load(sc->sc_dmat, ccb->ccb_dmamap,
+			err = bus_dmamap_load(sc->sc_data_dmat, ccb->ccb_dmamap,
 			    xs->data, xs->datalen, NULL,
 			    (xs->xs_control & XS_CTL_NOSLEEP) ?
 			    BUS_DMA_NOWAIT : BUS_DMA_WAITOK);
@@ -620,7 +639,7 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 				scsipi_done(xs);
 				return;
 			}
-			bus_dmamap_sync(sc->sc_dmat, ccb->ccb_dmamap, 0,
+			bus_dmamap_sync(sc->sc_data_dmat, ccb->ccb_dmamap, 0,
 			    ccb->ccb_dmamap->dm_mapsize,
 			    (xs->xs_control & XS_CTL_DATA_IN) ?
 			    BUS_DMASYNC_PREREAD : BUS_DMASYNC_PREWRITE);
@@ -670,7 +689,8 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 			if (small_write)
 				sc->sc_erratum_barrier = false;
 			if (xs->datalen > 0)
-				bus_dmamap_unload(sc->sc_dmat, ccb->ccb_dmamap);
+				bus_dmamap_unload(sc->sc_data_dmat,
+				    ccb->ccb_dmamap);
 			ccb->ccb_flags = 0;
 			mutex_exit(&sc->sc_lock);
 			xs->error = XS_DRIVER_STUFFUP;
@@ -695,7 +715,7 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 				if (small_write)
 					sc->sc_erratum_barrier = false;
 				if (xs->datalen > 0)
-					bus_dmamap_unload(sc->sc_dmat,
+					bus_dmamap_unload(sc->sc_data_dmat,
 					    ccb->ccb_dmamap);
 				ccb->ccb_flags = 0;
 				mutex_exit(&sc->sc_lock);
@@ -760,11 +780,11 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	tsb = &sc->sc_pool->tsb[ldn];
 
 	if (xs->datalen > 0) {
-		bus_dmamap_sync(sc->sc_dmat, ccb->ccb_dmamap, 0,
+		bus_dmamap_sync(sc->sc_data_dmat, ccb->ccb_dmamap, 0,
 		    ccb->ccb_dmamap->dm_mapsize,
 		    (xs->xs_control & XS_CTL_DATA_IN) ?
 		    BUS_DMASYNC_POSTREAD : BUS_DMASYNC_POSTWRITE);
-		bus_dmamap_unload(sc->sc_dmat, ccb->ccb_dmamap);
+		bus_dmamap_unload(sc->sc_data_dmat, ccb->ccb_dmamap);
 	}
 
 	sc->sc_ldn[ldn].ldn_busy = false;
@@ -851,7 +871,7 @@ corv_timeout(void *arg)
 
 	xs = ccb->ccb_xs;
 	if (xs->datalen > 0)
-		bus_dmamap_unload(sc->sc_dmat, ccb->ccb_dmamap);
+		bus_dmamap_unload(sc->sc_data_dmat, ccb->ccb_dmamap);
 
 	sc->sc_ldn[ldn].ldn_busy = false;
 	sc->sc_ldn[ldn].ldn_ccb = NULL;
