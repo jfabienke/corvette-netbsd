@@ -29,15 +29,19 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 
 ```text
 $ gcc -Wall -Wextra -Werror -O2 harness/unit-test/test_corv_protocol.c -o build/test_corv_protocol && ./build/test_corv_protocol
-[PASS] 1. Wire-format struct sizes (SGE=8, SCB=36, TSB=26, POS=26)
-[PASS] 2. Hardware reset & post-reset 0x0F interrupt drain
-[PASS] 3. GET_POS_INFO (id=0x8efc, pos4b=0x08, puns=16, buses=2)
-[PASS] 4. Wide ASSIGN (targets 0..15, bit 27 pun[3], bit 23 REMOVE clean)
-[PASS] 5. Self-ID (target 7) assignment rejected with CMD_FAIL
-[PASS] 6. Long SCB (0x241F) + 17-segment zero-copy Scatter-Gather DMA
-[PASS] 7. 1/2/3-byte concurrent write erratum trap & serialization
-[PASS] 8. Fault injection: SCSI_CHECK (0x02) & SCSI_BUSY (0x08) TSB
-ALL 8 CORVETTE PROTOCOL & ERRATUM TESTS PASSED.
+[PASS]  1. Wire-format struct sizes (SGE=8, SCB=36, TSB=26, POS=26)
+[PASS]  2. Hardware reset & post-reset 0x0F interrupt drain
+[PASS]  3. GET_POS_INFO (id=0x8efc, pos4b=0x08, puns=16, bus=1)
+[PASS]  4. Wide ASSIGN (targets 0..15, bit 27 pun[3], bit 23 clean)
+[PASS]  5. Self-ID (target 7) & oversized CDB (16B READ(16)) rejected
+[PASS]  6. Full 65,536-byte unaligned 17-seg zero-copy S/G DMA
+[PASS]  7. Short-transfer residual preserved (resid=4096 bytes)
+[PASS]  8. 18-device dynamic LRU eviction across 15 LDNs (REMOVE->SET)
+[PASS]  9. Async 1/2/3-byte concurrent write erratum trap & serialization
+[PASS] 10. Timeout ABORT ack & HW_RESET DMA-quiesce escalation
+[PASS] 11. Stale callout drain lock prevents reused-CCB abort race
+[PASS] 12. SCSI_CHECK (0x02) maps to XS_BUSY for NetBSD REQUEST SENSE
+ALL 12 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
 scsi_corvette.c syntax check PASSED
 ```
 

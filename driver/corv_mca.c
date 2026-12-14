@@ -32,10 +32,11 @@ __KERNEL_RCSID(0, "$NetBSD$");
 
 #include <dev/mca/corvreg.h>
 
-#define CORV_MAX_BUS		2
+#define CORV_MAX_BUS		1	/* Single channel until ch-1 verified */
 #define CORV_MAX_SG		32	/* >= 17 segs for unaligned 64KB MAXPHYS */
 #define CORV_MAX_XFER		(64 * 1024)
 #define CORV_CMD_TIMEOUT_US	500000
+#define CORV_ABORT_TIMEOUT_MS	2000
 
 struct corv_softc;
 
@@ -44,10 +45,12 @@ struct corv_ccb {
 	struct scsipi_xfer	*ccb_xs;
 	bus_dmamap_t		 ccb_dmamap;
 	callout_t		 ccb_timeout;
+	bool			 ccb_armed;
 	int			 ccb_ldn;
 	int			 ccb_flags;
 #define CORV_CCB_ACTIVE		0x01
 #define CORV_CCB_SMALL_WRITE	0x02
+#define CORV_CCB_ABORTING	0x04
 };
 
 struct corv_ldn {
@@ -56,6 +59,8 @@ struct corv_ldn {
 	int			 ldn_lun;
 	bool			 ldn_mapped;
 	bool			 ldn_busy;
+	bool			 ldn_reserved;	/* Held across ASSIGN */
+	bool			 ldn_draining;	/* Waiting for stale callout */
 	uint64_t		 ldn_last_used;
 	struct corv_ccb		*ldn_ccb;
 };
@@ -99,8 +104,10 @@ struct corv_softc {
 	uint64_t		 sc_lru_clock;
 	int			 sc_active_count;
 	bool			 sc_erratum_barrier;
+	bool			 sc_resetting;
 
-	/* HBA (LDN 0xF) synchronous command completion state */
+	/* HBA (LDN 0xF) serialized synchronous command completion state */
+	bool			 sc_hba_busy;
 	bool			 sc_hba_done;
 	uint8_t			 sc_hba_event;
 
@@ -122,6 +129,8 @@ static int	corv_wait_not_busy(struct corv_softc *, int);
 static int	corv_wait_cmd_empty(struct corv_softc *, int);
 static int	corv_issue_cmd(struct corv_softc *, uint32_t, uint8_t);
 static int	corv_poll_hba(struct corv_softc *, int, bool);
+static int	corv_hw_reset_raw(struct corv_softc *);
+static void	corv_hba_reset_locked(struct corv_softc *, int);
 static int	corv_get_pos_info(struct corv_softc *);
 static int	corv_assign_ldn(struct corv_softc *, int, int, int, int, int);
 static int	corv_alloc_ldn(struct corv_softc *, int, int, int);
@@ -201,9 +210,9 @@ corv_issue_cmd(struct corv_softc *sc, uint32_t cir_val, uint8_t attn)
 }
 
 /*
- * Poll for an HBA-level (LDN 0xF) interrupt completion (must hold sc_lock
- * if called after attach; during attach interrupts are disabled).
- * Dispatches any concurrent target LDN completions via corv_intr_locked().
+ * Poll for an HBA-level (LDN 0xF) interrupt completion.
+ * Callers must serialize via sc->sc_hba_busy so concurrent target completions
+ * dispatched through corv_intr_locked() cannot reenter HBA transactions.
  */
 static int
 corv_poll_hba(struct corv_softc *sc, int timeout_us, bool accept_reset)
@@ -229,6 +238,135 @@ corv_poll_hba(struct corv_softc *sc, int timeout_us, bool accept_reset)
 }
 
 /*
+ * Perform low-level hardware reset and drain the post-reset 0x0F interrupt.
+ * Leaves DMA enabled and host interrupts masked.
+ */
+static int
+corv_hw_reset_raw(struct corv_softc *sc)
+{
+	int err;
+
+	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_HW_RESET);
+	delay(50);
+	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_ENABLE_DMA);
+
+	err = corv_wait_not_busy(sc, CORV_CMD_TIMEOUT_US);
+	if (err != 0)
+		return err;
+
+	return corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, true);
+}
+
+/*
+ * Cancel a CCB's callout safely from locked context. If the callout has
+ * already fired and is racing for sc_lock, mark ldn_draining so the LDN
+ * cannot be reused until corv_timeout() enters and clears ldn_draining.
+ */
+static void
+corv_cancel_callout_locked(struct corv_softc *sc, struct corv_ccb *ccb)
+{
+	int ldn = ccb->ccb_ldn;
+
+	if (!ccb->ccb_armed)
+		return;
+
+	if (callout_stop(&ccb->ccb_timeout)) {
+		/* Expired/firing: defer LDN reuse until corv_timeout drains */
+		sc->sc_ldn[ldn].ldn_draining = true;
+	} else {
+		ccb->ccb_armed = false;
+	}
+}
+
+/*
+ * Escalation path when an LDN abort fails or times out: hard-reset the HBA
+ * so all DMA ceases before unloading any in-flight DMA mappings or completing
+ * transfers. Must be called with sc_lock held.
+ */
+static void
+corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
+{
+	struct scsipi_xfer *done_xs[CORV_LDN_MAX];
+	int done_err[CORV_LDN_MAX];
+	int ndone = 0, i;
+
+	if (sc->sc_resetting)
+		return;
+	sc->sc_resetting = true;
+	sc->sc_hba_busy = true;
+
+	aprint_error_dev(sc->sc_dev,
+	    "escalating to hardware reset to quiesce DMA (ldn %d)\n",
+	    timedout_ldn);
+
+	/*
+	 * 1. Quiesce all adapter DMA via hardware reset BEFORE unloading any
+	 *    DMA mappings or releasing buffers back to NetBSD.
+	 */
+	if (corv_hw_reset_raw(sc) != 0)
+		aprint_error_dev(sc->sc_dev,
+		    "hardware reset drain timed out\n");
+
+	/* 2. Collect and tear down every in-flight CCB safely */
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		if (sc->sc_ldn[i].ldn_busy && sc->sc_ldn[i].ldn_ccb != NULL) {
+			struct corv_ccb *ccb = sc->sc_ldn[i].ldn_ccb;
+			struct scsipi_xfer *xs = ccb->ccb_xs;
+
+			corv_cancel_callout_locked(sc, ccb);
+
+			if (xs->datalen > 0) {
+				bus_dmamap_sync(sc->sc_data_dmat,
+				    ccb->ccb_dmamap, 0,
+				    ccb->ccb_dmamap->dm_mapsize,
+				    (xs->xs_control & XS_CTL_DATA_IN) ?
+				    BUS_DMASYNC_POSTREAD :
+				    BUS_DMASYNC_POSTWRITE);
+				bus_dmamap_unload(sc->sc_data_dmat,
+				    ccb->ccb_dmamap);
+			}
+
+			done_xs[ndone] = xs;
+			done_err[ndone] = (i == timedout_ldn ||
+			    (ccb->ccb_flags & CORV_CCB_ABORTING)) ?
+			    XS_TIMEOUT : XS_RESET;
+			ndone++;
+
+			ccb->ccb_xs = NULL;
+			ccb->ccb_flags = 0;
+			sc->sc_ldn[i].ldn_busy = false;
+			sc->sc_ldn[i].ldn_ccb = NULL;
+		}
+		sc->sc_ldn[i].ldn_mapped = false;
+		sc->sc_ldn[i].ldn_reserved = false;
+	}
+
+	sc->sc_active_count = 0;
+	sc->sc_erratum_barrier = false;
+
+	/* 3. Clear firmware default LDNs (0..14) so tables stay synchronized */
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		if (corv_assign_ldn(sc, i, 0, 0, 0, CORV_ASSIGN_REMOVE) != 0)
+			aprint_error_dev(sc->sc_dev,
+			    "post-reset REMOVE_LDN %d failed\n", i);
+	}
+
+	corv_write_1(sc, CORV_REG_BCR,
+	    CORV_BCR_ENABLE_DMA | CORV_BCR_ENABLE_INTR);
+
+	sc->sc_hba_busy = false;
+	sc->sc_resetting = false;
+
+	/* 4. Complete affected transfers outside sc_lock */
+	mutex_exit(&sc->sc_lock);
+	for (i = 0; i < ndone; i++) {
+		done_xs[i]->error = done_err[i];
+		scsipi_done(done_xs[i]);
+	}
+	mutex_enter(&sc->sc_lock);
+}
+
+/*
  * Query adapter configuration via IM_GET_POS_INFO (0x1C0A) on LDN 0xF.
  */
 static int
@@ -238,7 +376,7 @@ corv_get_pos_info(struct corv_softc *sc)
 	struct corv_pos_info *pi = &sc->sc_pool->pos_buf.info;
 	uint32_t buflen = sc->sc_is_corvette ?
 	    CORV_POS_INFO_LEN_FW : CORV_POS_INFO_LEN_STD;
-	int err, retr;
+	int err = EIO, retr;
 
 	for (retr = 0; retr < 3; retr++) {
 		memset(scb, 0, sizeof(*scb));
@@ -281,17 +419,22 @@ corv_get_pos_info(struct corv_softc *sc)
 		sc->sc_irq = pi->int_level;
 	if (sc->sc_is_corvette) {
 		/*
-		 * Extended POS4B bit 3 indicates Separate Bus / Wide mode
-		 * (verified against Linux ibmmca.c probe_bus_mode and real
-		 * Corvette hardware).
+		 * Extended POS4B bit 3 indicates Separate Bus / Wide mode.
+		 * Expose only a single channel until channel-1 addressing is
+		 * verified on real dual-bus hardware so channel 1 can never
+		 * alias targets on channel 0.
 		 */
 		if (pi->pos_4b & CORV_POS4B_SEPARATE_BUS) {
 			sc->sc_ntargets = 16;
-			sc->sc_nbus = (le16toh(pi->num_bus) == 2) ? 2 : 1;
+			if (le16toh(pi->num_bus) > 1)
+				aprint_normal_dev(sc->sc_dev,
+				    "separate bus mode detected; exposing "
+				    "channel 0 only until channel-1 routing "
+				    "is verified\n");
 		} else {
 			sc->sc_ntargets = (pi->num_puns == 16) ? 16 : 8;
-			sc->sc_nbus = 1;
 		}
+		sc->sc_nbus = 1;
 	}
 
 #ifdef SCSIDEBUG
@@ -307,7 +450,7 @@ corv_get_pos_info(struct corv_softc *sc)
 
 /*
  * Issue IM_ASSIGN_IMM_CMD (0x040E) to bind or remove (target, lun) -> ldn,
- * and synchronously wait for HBA completion.
+ * and synchronously wait for HBA completion. Caller must hold sc_hba_busy.
  *
  * Bit layout (IBM SCB spec / Linux ibmmca.c):
  *   bits 15:0  = 0x040E (IM_ASSIGN_IMM_CMD)
@@ -322,8 +465,9 @@ corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
     int op)
 {
 	uint32_t imm;
-	int err, retr;
+	int err = EIO, retr;
 
+	KASSERT(bus == 0);
 	(void)bus;
 
 	imm = CORV_IMM_ASSIGN;
@@ -346,28 +490,43 @@ corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
 	return err;
 }
 
+/*
+ * Allocate (or reuse) an LDN for (bus, target, lun).
+ * Serializes HBA ASSIGN transactions via sc_hba_busy and reserves the chosen
+ * LDN across corv_poll_hba() so reentrant requests cannot steal it.
+ * Returns the allocated LDN with ldn_reserved = true on success, or -1.
+ */
 static int
 corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 {
 	int i, lru_idx = -1;
 	uint64_t lru_min = UINT64_MAX;
 
-	/* 1. Fast path: already mapped */
+	/* 1. Fast path: already mapped and idle */
 	for (i = 0; i < CORV_LDN_MAX; i++) {
 		if (sc->sc_ldn[i].ldn_mapped &&
 		    sc->sc_ldn[i].ldn_bus == bus &&
 		    sc->sc_ldn[i].ldn_target == target &&
 		    sc->sc_ldn[i].ldn_lun == lun) {
-			if (sc->sc_ldn[i].ldn_busy)
+			if (sc->sc_ldn[i].ldn_busy ||
+			    sc->sc_ldn[i].ldn_reserved ||
+			    sc->sc_ldn[i].ldn_draining)
 				return -1;
+			sc->sc_ldn[i].ldn_reserved = true;
 			sc->sc_ldn[i].ldn_last_used = ++sc->sc_lru_clock;
 			return i;
 		}
 	}
 
-	/* 2. Find unmapped or LRU idle LDN */
+	/* Serialize HBA ASSIGN commands (non-reentrant) */
+	if (sc->sc_hba_busy || sc->sc_resetting)
+		return -1;
+
+	/* 2. Find unmapped or LRU idle LDN (skip busy, reserved, draining) */
 	for (i = 0; i < CORV_LDN_MAX; i++) {
-		if (sc->sc_ldn[i].ldn_busy)
+		if (sc->sc_ldn[i].ldn_busy ||
+		    sc->sc_ldn[i].ldn_reserved ||
+		    sc->sc_ldn[i].ldn_draining)
 			continue;
 		if (!sc->sc_ldn[i].ldn_mapped) {
 			lru_idx = i;
@@ -382,23 +541,34 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 	if (lru_idx < 0)
 		return -1;
 
+	/* Reserve HBA and candidate LDN BEFORE corv_poll_hba() can drop lock */
+	sc->sc_hba_busy = true;
+	sc->sc_ldn[lru_idx].ldn_reserved = true;
+
 	/* Evict prior mapping before reassigning */
 	if (sc->sc_ldn[lru_idx].ldn_mapped) {
 		if (corv_assign_ldn(sc, lru_idx, 0, 0, 0,
-		    CORV_ASSIGN_REMOVE) != 0)
+		    CORV_ASSIGN_REMOVE) != 0) {
+			sc->sc_ldn[lru_idx].ldn_reserved = false;
+			sc->sc_hba_busy = false;
 			return -1;
+		}
 		sc->sc_ldn[lru_idx].ldn_mapped = false;
 	}
 
 	if (corv_assign_ldn(sc, lru_idx, bus, target, lun,
-	    CORV_ASSIGN_SET) != 0)
+	    CORV_ASSIGN_SET) != 0) {
+		sc->sc_ldn[lru_idx].ldn_reserved = false;
+		sc->sc_hba_busy = false;
 		return -1;
+	}
 
 	sc->sc_ldn[lru_idx].ldn_bus = bus;
 	sc->sc_ldn[lru_idx].ldn_target = target;
 	sc->sc_ldn[lru_idx].ldn_lun = lun;
 	sc->sc_ldn[lru_idx].ldn_mapped = true;
 	sc->sc_ldn[lru_idx].ldn_last_used = ++sc->sc_lru_clock;
+	sc->sc_hba_busy = false;
 	return lru_idx;
 }
 
@@ -408,11 +578,14 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	struct mca_attach_args *ma = aux;
 	struct corv_softc *sc = device_private(self);
 	bus_addr_t iobase;
-	int io_idx, rseg, i;
+	int io_idx, rseg = 0, i, nccbs = 0, err;
+	bool io_mapped = false, pool_alloc = false, pool_mapped = false;
+	bool pool_map_created = false, pool_map_loaded = false;
 
 	sc->sc_dev = self;
 	sc->sc_iot = ma->ma_iot;
 	sc->sc_dmat = ma->ma_dmat;
+	sc->sc_data_dmat = ma->ma_dmat;
 	sc->sc_mca_id = ma->ma_id;
 	sc->sc_is_corvette = (ma->ma_id == MCA_PRODUCT_IBM_SCSI2_FW);
 	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_BIO);
@@ -435,13 +608,8 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 			    (ma->ma_pos[3] & CORV_POS3_ID_HI_BIT) >> 1;
 	}
 
-	if (sc->sc_is_corvette) {
-		sc->sc_ntargets = 16;
-		sc->sc_nbus = (ma->ma_pos[7] & CORV_POS7_BUS_SEPARATE) ? 2 : 1;
-	} else {
-		sc->sc_ntargets = 8;
-		sc->sc_nbus = 1;
-	}
+	sc->sc_ntargets = sc->sc_is_corvette ? 16 : 8;
+	sc->sc_nbus = 1;
 
 	aprint_normal(" slot %d iobase 0x%lx irq %d scsi-id %d: IBM %s\n",
 	    ma->ma_slot + 1, (unsigned long)iobase, sc->sc_irq,
@@ -451,22 +619,40 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 
 	if (bus_space_map(sc->sc_iot, iobase, CORV_IO_SIZE, 0, &sc->sc_ioh)) {
 		aprint_error_dev(self, "cannot map I/O space\n");
-		return;
+		goto fail;
 	}
+	io_mapped = true;
 
 	/* Allocate DMA control pool for SCB/TSB/SGE/POS_INFO */
 	if (bus_dmamem_alloc(sc->sc_dmat, sizeof(*sc->sc_pool), PAGE_SIZE, 0,
-	    &sc->sc_pool_seg, 1, &rseg, BUS_DMA_NOWAIT) != 0 ||
-	    bus_dmamem_map(sc->sc_dmat, &sc->sc_pool_seg, rseg,
-	    sizeof(*sc->sc_pool), (void **)&sc->sc_pool,
-	    BUS_DMA_NOWAIT | BUS_DMA_COHERENT) != 0 ||
-	    bus_dmamap_create(sc->sc_dmat, sizeof(*sc->sc_pool), 1,
-	    sizeof(*sc->sc_pool), 0, BUS_DMA_NOWAIT, &sc->sc_pool_map) != 0 ||
-	    bus_dmamap_load(sc->sc_dmat, sc->sc_pool_map, sc->sc_pool,
-	    sizeof(*sc->sc_pool), NULL, BUS_DMA_NOWAIT) != 0) {
+	    &sc->sc_pool_seg, 1, &rseg, BUS_DMA_NOWAIT) != 0) {
 		aprint_error_dev(self, "cannot allocate DMA control pool\n");
-		return;
+		goto fail;
 	}
+	pool_alloc = true;
+
+	if (bus_dmamem_map(sc->sc_dmat, &sc->sc_pool_seg, rseg,
+	    sizeof(*sc->sc_pool), (void **)&sc->sc_pool,
+	    BUS_DMA_NOWAIT | BUS_DMA_COHERENT) != 0) {
+		aprint_error_dev(self, "cannot map DMA control pool\n");
+		goto fail;
+	}
+	pool_mapped = true;
+
+	if (bus_dmamap_create(sc->sc_dmat, sizeof(*sc->sc_pool), 1,
+	    sizeof(*sc->sc_pool), 0, BUS_DMA_NOWAIT, &sc->sc_pool_map) != 0) {
+		aprint_error_dev(self, "cannot create DMA pool map\n");
+		goto fail;
+	}
+	pool_map_created = true;
+
+	if (bus_dmamap_load(sc->sc_dmat, sc->sc_pool_map, sc->sc_pool,
+	    sizeof(*sc->sc_pool), NULL, BUS_DMA_NOWAIT) != 0) {
+		aprint_error_dev(self, "cannot load DMA pool map\n");
+		goto fail;
+	}
+	pool_map_loaded = true;
+
 	memset(sc->sc_pool, 0, sizeof(*sc->sc_pool));
 	sc->sc_pool_paddr = sc->sc_pool_map->dm_segs[0].ds_addr;
 
@@ -474,11 +660,13 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	 * Hardware reset, enable DMA (interrupts off while draining reset
 	 * completion, querying GET_POS_INFO, and clearing default LDNs).
 	 */
-	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_HW_RESET);
-	delay(50);
-	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_ENABLE_DMA);
-	(void)corv_wait_not_busy(sc, CORV_CMD_TIMEOUT_US);
-	(void)corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, true);
+	sc->sc_hba_busy = true;
+	err = corv_hw_reset_raw(sc);
+	if (err != 0) {
+		aprint_error_dev(self, "hardware reset failed (%d)\n", err);
+		sc->sc_hba_busy = false;
+		goto fail;
+	}
 
 	if (corv_get_pos_info(sc) != 0)
 		aprint_verbose_dev(self,
@@ -504,29 +692,39 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 		    BUS_DMA_NOWAIT | BUS_DMA_ALLOCNOW,
 		    &sc->sc_ccbs[i].ccb_dmamap) != 0) {
 			aprint_error_dev(self, "cannot create CCB DMA map %d\n", i);
-			return;
+			sc->sc_hba_busy = false;
+			goto fail;
 		}
 		sc->sc_ccbs[i].ccb_sc = sc;
 		sc->sc_ccbs[i].ccb_ldn = i;
 		callout_init(&sc->sc_ccbs[i].ccb_timeout, CALLOUT_MPSAFE);
+		nccbs++;
 	}
 
 	/* Clear default firmware LDN mappings (0..14) before dynamic use */
-	for (i = 0; i < CORV_LDN_MAX; i++)
-		(void)corv_assign_ldn(sc, i, 0, 0, 0, CORV_ASSIGN_REMOVE);
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		err = corv_assign_ldn(sc, i, 0, 0, 0, CORV_ASSIGN_REMOVE);
+		if (err != 0) {
+			aprint_error_dev(self,
+			    "failed to clear default LDN %d (%d)\n", i, err);
+			sc->sc_hba_busy = false;
+			goto fail;
+		}
+	}
+	sc->sc_hba_busy = false;
 
 	sc->sc_ih = mca_intr_establish(ma->ma_mc, sc->sc_irq, IPL_BIO,
 	    corv_intr, sc);
 	if (sc->sc_ih == NULL) {
 		aprint_error_dev(self, "cannot establish interrupt %d\n",
 		    sc->sc_irq);
-		return;
+		goto fail;
 	}
 
 	corv_write_1(sc, CORV_REG_BCR,
 	    CORV_BCR_ENABLE_DMA | CORV_BCR_ENABLE_INTR);
 
-	/* Wire up scsipi(9) adapter & channels */
+	/* Wire up scsipi(9) adapter & single verified channel */
 	sc->sc_adapter.adapt_dev = self;
 	sc->sc_adapter.adapt_nchannels = sc->sc_nbus;
 	sc->sc_adapter.adapt_openings = CORV_LDN_MAX;
@@ -544,6 +742,27 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 		chan->chan_id = sc->sc_adapter_id;
 		config_found(self, chan, scsiprint, CFARGS_NONE);
 	}
+	return;
+
+fail:
+	if (io_mapped)
+		corv_write_1(sc, CORV_REG_BCR, 0);
+	for (i = 0; i < nccbs; i++) {
+		callout_destroy(&sc->sc_ccbs[i].ccb_timeout);
+		bus_dmamap_destroy(sc->sc_data_dmat, sc->sc_ccbs[i].ccb_dmamap);
+	}
+	if (pool_map_loaded)
+		bus_dmamap_unload(sc->sc_dmat, sc->sc_pool_map);
+	if (pool_map_created)
+		bus_dmamap_destroy(sc->sc_dmat, sc->sc_pool_map);
+	if (pool_mapped)
+		bus_dmamem_unmap(sc->sc_dmat, sc->sc_pool,
+		    sizeof(*sc->sc_pool));
+	if (pool_alloc)
+		bus_dmamem_free(sc->sc_dmat, &sc->sc_pool_seg, rseg);
+	if (io_mapped)
+		bus_space_unmap(sc->sc_iot, sc->sc_ioh, CORV_IO_SIZE);
+	mutex_destroy(&sc->sc_lock);
 }
 
 static void
@@ -573,6 +792,13 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 		xs = arg;
 		periph = xs->xs_periph;
 
+		/* Reject unsupported CDB lengths (SCB holds at most 12 bytes) */
+		if (xs->cmdlen == 0 || xs->cmdlen > sizeof(scb->scb_u2.cdb)) {
+			xs->error = XS_DRIVER_STUFFUP;
+			scsipi_done(xs);
+			return;
+		}
+
 		/* Never attempt to ASSIGN or select the HBA's own SCSI ID */
 		if (periph->periph_target == sc->sc_adapter_id) {
 			xs->error = XS_SELTIMEOUT;
@@ -586,10 +812,10 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 		mutex_enter(&sc->sc_lock);
 
 		/*
-		 * 1/2/3-byte concurrent write erratum mitigation:
-		 * Serialize small writes so no other SCB runs concurrently.
+		 * Hold off submissions during hardware reset recovery or
+		 * 1/2/3-byte concurrent write erratum serialization.
 		 */
-		if (sc->sc_erratum_barrier ||
+		if (sc->sc_resetting || sc->sc_erratum_barrier ||
 		    (small_write && sc->sc_active_count > 0)) {
 			mutex_exit(&sc->sc_lock);
 			xs->error = XS_RESOURCE_SHORTAGE;
@@ -606,6 +832,19 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 			return;
 		}
 
+		/*
+		 * Re-check erratum barrier after corv_alloc_ldn(), since
+		 * corv_poll_hba() may have temporarily released sc_lock.
+		 */
+		if (sc->sc_resetting || sc->sc_erratum_barrier ||
+		    (small_write && sc->sc_active_count > 0)) {
+			sc->sc_ldn[ldn].ldn_reserved = false;
+			mutex_exit(&sc->sc_lock);
+			xs->error = XS_RESOURCE_SHORTAGE;
+			scsipi_done(xs);
+			return;
+		}
+
 		ccb = &sc->sc_ccbs[ldn];
 		ccb->ccb_xs = xs;
 		ccb->ccb_flags = CORV_CCB_ACTIVE |
@@ -613,7 +852,12 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 
 		scb = &sc->sc_pool->scb[ldn];
 		memset(scb, 0, sizeof(*scb));
+		memset(&sc->sc_pool->tsb[ldn], 0, sizeof(sc->sc_pool->tsb[ldn]));
 
+		/*
+		 * Leave CORV_ENA_TSB_ON_ERR clear so the adapter always writes
+		 * the TSB (preserving residual byte counts on short transfers).
+		 */
 		enable = CORV_ENA_RETRY | CORV_ENA_SUPPRESS_SHORT |
 		    CORV_ENA_BYPASS_BUF;
 		if (xs->xs_control & XS_CTL_DATA_IN)
@@ -621,8 +865,7 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 
 		scb->scb_cmd = htole16(CORV_CMD_OTHER_SCSI);
 		scb->scb_u1.cdb_len = htole32((uint32_t)xs->cmdlen);
-		memcpy(scb->scb_u2.cdb, xs->cmd,
-		    uimin(xs->cmdlen, sizeof(scb->scb_u2.cdb)));
+		memcpy(scb->scb_u2.cdb, xs->cmd, xs->cmdlen);
 
 		scb->scb_tsb_addr = htole32((uint32_t)(sc->sc_pool_paddr +
 		    offsetof(struct corv_dma_pool, tsb[ldn])));
@@ -633,7 +876,9 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 			    (xs->xs_control & XS_CTL_NOSLEEP) ?
 			    BUS_DMA_NOWAIT : BUS_DMA_WAITOK);
 			if (err != 0) {
+				ccb->ccb_xs = NULL;
 				ccb->ccb_flags = 0;
+				sc->sc_ldn[ldn].ldn_reserved = false;
 				mutex_exit(&sc->sc_lock);
 				xs->error = XS_DRIVER_STUFFUP;
 				scsipi_done(xs);
@@ -674,6 +919,7 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 		    BUS_DMASYNC_PREWRITE | BUS_DMASYNC_PREREAD);
 
 		sc->sc_ldn[ldn].ldn_busy = true;
+		sc->sc_ldn[ldn].ldn_reserved = false;
 		sc->sc_ldn[ldn].ldn_ccb = ccb;
 		sc->sc_active_count++;
 		if (small_write)
@@ -685,12 +931,14 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 		    CORV_ATTN_LONG_SCB | (uint8_t)ldn);
 		if (err != 0) {
 			sc->sc_ldn[ldn].ldn_busy = false;
+			sc->sc_ldn[ldn].ldn_ccb = NULL;
 			sc->sc_active_count--;
 			if (small_write)
 				sc->sc_erratum_barrier = false;
 			if (xs->datalen > 0)
 				bus_dmamap_unload(sc->sc_data_dmat,
 				    ccb->ccb_dmamap);
+			ccb->ccb_xs = NULL;
 			ccb->ccb_flags = 0;
 			mutex_exit(&sc->sc_lock);
 			xs->error = XS_DRIVER_STUFFUP;
@@ -702,28 +950,34 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 			int timeout = uimax(xs->timeout, 1000) * 1000;
 			uint8_t done_ldn;
 
-			while (timeout-- > 0) {
+			while (timeout-- > 0 && sc->sc_ldn[ldn].ldn_busy) {
 				if (corv_intr_locked(sc, &done_ldn) &&
 				    done_ldn == (uint8_t)ldn)
 					break;
 				delay(1);
 			}
 			if (sc->sc_ldn[ldn].ldn_busy) {
-				sc->sc_ldn[ldn].ldn_busy = false;
-				sc->sc_ldn[ldn].ldn_ccb = NULL;
-				sc->sc_active_count--;
-				if (small_write)
-					sc->sc_erratum_barrier = false;
-				if (xs->datalen > 0)
-					bus_dmamap_unload(sc->sc_data_dmat,
-					    ccb->ccb_dmamap);
-				ccb->ccb_flags = 0;
-				mutex_exit(&sc->sc_lock);
-				xs->error = XS_TIMEOUT;
-				scsipi_done(xs);
-				return;
+				int abort_wait = 500000;
+
+				ccb->ccb_flags |= CORV_CCB_ABORTING;
+				if (corv_issue_cmd(sc, CORV_IMM_ABORT,
+				    CORV_ATTN_IMM_CMD | (uint8_t)ldn) == 0) {
+					while (abort_wait-- > 0 &&
+					    sc->sc_ldn[ldn].ldn_busy) {
+						(void)corv_intr_locked(sc,
+						    NULL);
+						delay(1);
+					}
+				}
+				/*
+				 * If abort was not acknowledged, escalate to
+				 * hardware reset BEFORE releasing DMA maps.
+				 */
+				if (sc->sc_ldn[ldn].ldn_busy)
+					corv_hba_reset_locked(sc, ldn);
 			}
 		} else {
+			ccb->ccb_armed = true;
 			callout_reset(&ccb->ccb_timeout,
 			    mstohz(uimax(xs->timeout, 1000)),
 			    corv_timeout, ccb);
@@ -745,6 +999,8 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	struct corv_ccb *ccb;
 	struct scsipi_xfer *xs;
 	struct corv_tsb *tsb;
+	uint32_t resid;
+	bool was_aborting;
 
 	bsr = corv_read_1(sc, CORV_REG_BSR);
 	if ((bsr & CORV_BSR_INTR_REQ) == 0)
@@ -775,7 +1031,8 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 
 	ccb = sc->sc_ldn[ldn].ldn_ccb;
-	callout_stop(&ccb->ccb_timeout);
+	corv_cancel_callout_locked(sc, ccb);
+	was_aborting = ((ccb->ccb_flags & CORV_CCB_ABORTING) != 0);
 	xs = ccb->ccb_xs;
 	tsb = &sc->sc_pool->tsb[ldn];
 
@@ -792,39 +1049,52 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	sc->sc_active_count--;
 	if (ccb->ccb_flags & CORV_CCB_SMALL_WRITE)
 		sc->sc_erratum_barrier = false;
+	ccb->ccb_xs = NULL;
 	ccb->ccb_flags = 0;
 
-	switch (event) {
-	case CORV_ISR_SCB_OK:
-	case CORV_ISR_SCB_RETRY:
-		xs->status = SCSI_OK;
-		xs->error = XS_NOERROR;
-		xs->resid = 0;
-		break;
-	default:
-		xs->status = tsb->tsb_dev_status;
-		xs->resid = (int)le32toh(tsb->tsb_residual);
-#ifdef SCSIDEBUG
-		aprint_verbose_dev(sc->sc_dev,
-		    "TSB err ldn=%u evt=0x%02x end=0x%04x dev_st=0x%02x "
-		    "cmd_st=0x%02x dev_err=0x%02x cmd_err=0x%02x resid=%u\n",
-		    ldn, event, le16toh(tsb->tsb_end_status),
-		    tsb->tsb_dev_status, tsb->tsb_cmd_status,
-		    tsb->tsb_dev_error, tsb->tsb_cmd_error,
-		    le32toh(tsb->tsb_residual));
-#endif
-		if (xs->status == SCSI_CHECK) {
-			/* Let scsipi(9) issue REQUEST SENSE */
+	resid = le32toh(tsb->tsb_residual);
+	if (resid > (uint32_t)xs->datalen)
+		resid = (uint32_t)xs->datalen;
+
+	if (was_aborting) {
+		xs->error = XS_TIMEOUT;
+		xs->resid = xs->datalen;
+	} else {
+		switch (event) {
+		case CORV_ISR_SCB_OK:
+		case CORV_ISR_SCB_RETRY:
+			xs->status = SCSI_OK;
 			xs->error = XS_NOERROR;
-		} else if (xs->status == SCSI_BUSY ||
-		    xs->status == SCSI_QUEUE_FULL) {
-			xs->error = XS_BUSY;
-		} else if (tsb->tsb_cmd_error == 0x10) {
-			xs->error = XS_SELTIMEOUT;
-		} else {
-			xs->error = XS_DRIVER_STUFFUP;
+			xs->resid = (int)resid;
+			break;
+		default:
+			xs->status = tsb->tsb_dev_status;
+			xs->resid = (int)resid;
+#ifdef SCSIDEBUG
+			aprint_verbose_dev(sc->sc_dev,
+			    "TSB err ldn=%u evt=0x%02x end=0x%04x "
+			    "dev_st=0x%02x cmd_st=0x%02x dev_err=0x%02x "
+			    "cmd_err=0x%02x resid=%u\n",
+			    ldn, event, le16toh(tsb->tsb_end_status),
+			    tsb->tsb_dev_status, tsb->tsb_cmd_status,
+			    tsb->tsb_dev_error, tsb->tsb_cmd_error, resid);
+#endif
+			if (xs->status == SCSI_CHECK) {
+				/*
+				 * NetBSD scsipi(9) requires XS_BUSY +
+				 * SCSI_CHECK to trigger REQUEST SENSE.
+				 */
+				xs->error = XS_BUSY;
+			} else if (xs->status == SCSI_BUSY ||
+			    xs->status == SCSI_QUEUE_FULL) {
+				xs->error = XS_BUSY;
+			} else if (tsb->tsb_cmd_error == 0x10) {
+				xs->error = XS_SELTIMEOUT;
+			} else {
+				xs->error = XS_DRIVER_STUFFUP;
+			}
+			break;
 		}
-		break;
 	}
 
 	mutex_exit(&sc->sc_lock);
@@ -850,38 +1120,50 @@ corv_timeout(void *arg)
 {
 	struct corv_ccb *ccb = arg;
 	struct corv_softc *sc = ccb->ccb_sc;
-	struct scsipi_xfer *xs;
 	int ldn = ccb->ccb_ldn;
 
 	mutex_enter(&sc->sc_lock);
+	ccb->ccb_armed = false;
+
+	/* Stale callout that raced with completion: release LDN drain lock */
+	if (sc->sc_ldn[ldn].ldn_draining) {
+		sc->sc_ldn[ldn].ldn_draining = false;
+		mutex_exit(&sc->sc_lock);
+		return;
+	}
+
 	if ((ccb->ccb_flags & CORV_CCB_ACTIVE) == 0 ||
 	    !sc->sc_ldn[ldn].ldn_busy || sc->sc_ldn[ldn].ldn_ccb != ccb) {
 		mutex_exit(&sc->sc_lock);
 		return;
 	}
 
-	aprint_error_dev(sc->sc_dev,
-	    "command timeout on ldn %d (bus %d target %d lun %d), aborting\n",
-	    ldn, sc->sc_ldn[ldn].ldn_bus, sc->sc_ldn[ldn].ldn_target,
-	    sc->sc_ldn[ldn].ldn_lun);
+	if ((ccb->ccb_flags & CORV_CCB_ABORTING) == 0) {
+		/*
+		 * Phase 1: Issue IM_ABORT_IMM_CMD (0x040F) and retain DMA map
+		 * and LDN ownership until the adapter acknowledges abort.
+		 */
+		aprint_error_dev(sc->sc_dev,
+		    "command timeout on ldn %d (bus %d target %d lun %d), "
+		    "issuing abort\n",
+		    ldn, sc->sc_ldn[ldn].ldn_bus, sc->sc_ldn[ldn].ldn_target,
+		    sc->sc_ldn[ldn].ldn_lun);
 
-	/* Issue Immediate Abort (0x040F) on the timed-out LDN */
-	(void)corv_issue_cmd(sc, CORV_IMM_ABORT,
-	    CORV_ATTN_IMM_CMD | (uint8_t)ldn);
+		ccb->ccb_flags |= CORV_CCB_ABORTING;
+		if (corv_issue_cmd(sc, CORV_IMM_ABORT,
+		    CORV_ATTN_IMM_CMD | (uint8_t)ldn) == 0) {
+			ccb->ccb_armed = true;
+			callout_reset(&ccb->ccb_timeout,
+			    mstohz(CORV_ABORT_TIMEOUT_MS), corv_timeout, ccb);
+			mutex_exit(&sc->sc_lock);
+			return;
+		}
+	}
 
-	xs = ccb->ccb_xs;
-	if (xs->datalen > 0)
-		bus_dmamap_unload(sc->sc_data_dmat, ccb->ccb_dmamap);
-
-	sc->sc_ldn[ldn].ldn_busy = false;
-	sc->sc_ldn[ldn].ldn_ccb = NULL;
-	sc->sc_active_count--;
-	if (ccb->ccb_flags & CORV_CCB_SMALL_WRITE)
-		sc->sc_erratum_barrier = false;
-	ccb->ccb_flags = 0;
-
+	/*
+	 * Phase 2: Abort submission failed or abort acknowledgement timed out.
+	 * Escalate to hardware reset to halt all DMA before freeing resources.
+	 */
+	corv_hba_reset_locked(sc, ldn);
 	mutex_exit(&sc->sc_lock);
-
-	xs->error = XS_TIMEOUT;
-	scsipi_done(xs);
 }

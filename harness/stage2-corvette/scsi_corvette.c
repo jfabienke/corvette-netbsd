@@ -3,10 +3,11 @@
  *
  * Forked from 86Box src/scsi/scsi_spock.c with Corvette-specific deltas:
  *  - MCA Adapter ID 0x8EFC (POS0=0xFC, POS1=0x8E) + extended POS (@8EFC.ADF)
- *  - 32-bit CIR I/O access + 20 MB/s Fast/Wide Dual-Bus (Separate / Combined)
+ *  - 8/16/32-bit CIR I/O access + 20 MB/s Fast/Wide SCSI-2 bus
  *  - 15 target LDNs (0x0..0xE) with Corvette 32-bit IM_ASSIGN_IMM_CMD (0x040E)
- *  - IM_GET_POS_INFO (0x1C0A) returning full 28-byte Corvette POS info block
- *  - IM_LONG_SCB (0x40) with Send Other SCSI Command (0x241F) + S/G lists
+ *  - IM_GET_POS_INFO (0x1C0A) returning 26-byte Corvette POS info block
+ *  - Asynchronous timer-driven IM_LONG_SCB (0x40) + Send Other SCSI (0x241F)
+ *    with bounded direct/S-G DMA, residual accounting, LUN patching, and ABORT
  *  - Fault injection & 1/2/3-byte concurrent write erratum assertion trap
  */
 #include <inttypes.h>
@@ -124,35 +125,37 @@ typedef struct {
 #pragma pack(pop)
 
 typedef struct {
-    int     bus;
-    int     target;
-    int     lun;
-    int     mapped;
-    int     active;
-    uint8_t irq_req;
+    int        bus;
+    int        target;
+    int        lun;
+    int        mapped;
+    int        active;
+    uint32_t   pending_scb_addr;
+    corv_scb_t pending_scb;
+    uint8_t    irq_req;
 } corv_ldn_state_t;
 
 typedef struct {
-    uint8_t  pos_regs[8];
-    uint16_t io_base;
-    int      irq;
-    int      adapter_id;
-    int      separate_bus;
+    uint8_t    pos_regs[8];
+    uint16_t   io_base;
+    int        irq;
+    int        adapter_id;
+    int        separate_bus;
 
-    uint8_t  bus[2];
-    uint8_t  basic_ctrl;
-    uint8_t  status;
-    uint8_t  irq_status;
-    uint32_t cir;
+    uint8_t    bus;
+    uint8_t    basic_ctrl;
+    uint8_t    status;
+    uint8_t    irq_status;
+    uint32_t   cir;
 
     corv_ldn_state_t ldn[CORV_LDN_MAX + 1];
     int              active_count;
+    pc_timer_t       callback_timer;
 
     /* Fault-injection toggles */
     int fault_erratum_trap;
     int fault_check_cond;
     int fault_busy;
-    int fault_irq_storm;
 } corvette_t;
 
 static void
@@ -198,7 +201,7 @@ corv_exec_get_pos_info(corvette_t *c, const corv_scb_t *scb)
     pi.num_luns       = 8;
     pi.num_puns       = c->separate_bus ? 16 : 8;
     pi.num_ldns       = CORV_LDN_MAX;
-    pi.num_bus        = c->separate_bus ? 2 : 1;
+    pi.num_bus        = 1; /* Single verified bus until channel-1 routing */
 
     uint32_t n = scb->buf_len < sizeof(pi) ? scb->buf_len : (uint32_t)sizeof(pi);
     dma_bm_write(scb->buf_addr, (uint8_t *)&pi, n, 4);
@@ -206,7 +209,123 @@ corv_exec_get_pos_info(corvette_t *c, const corv_scb_t *scb)
 }
 
 static void
-corv_exec_scb(corvette_t *c, int ldn, uint32_t scb_addr)
+corv_complete_ldn(corvette_t *c, int ldn)
+{
+    corv_scb_t *scb = &c->ldn[ldn].pending_scb;
+    uint32_t scb_addr = c->ldn[ldn].pending_scb_addr;
+    corv_tsb_t tsb;
+    memset(&tsb, 0, sizeof(tsb));
+
+    c->ldn[ldn].active = 0;
+    if (c->active_count > 0)
+        c->active_count--;
+
+    if (c->fault_busy) {
+        tsb.dev_status = 0x08; /* SCSI_BUSY */
+        tsb.residual_byte_count = scb->buf_len;
+        if (scb->tsb_addr)
+            dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+        corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
+        return;
+    }
+    if (c->fault_check_cond) {
+        tsb.dev_status = 0x02; /* SCSI_CHECK */
+        tsb.residual_byte_count = scb->buf_len;
+        if (scb->tsb_addr)
+            dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+        corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
+        return;
+    }
+
+    scsi_device_t *dev = &scsi_devices[c->bus][c->ldn[ldn].target];
+    if (!scsi_device_present(dev)) {
+        tsb.cmd_error = 0x10;
+        tsb.residual_byte_count = scb->buf_len;
+        if (scb->tsb_addr)
+            dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+        corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
+        return;
+    }
+
+    /* Patch assigned LUN into CDB[1] bits 7:5 (matching scsi_spock.c) */
+    uint8_t cdb[12];
+    memcpy(cdb, scb->u2.cdb, sizeof(cdb));
+    cdb[1] = (uint8_t)((cdb[1] & 0x1f) | ((c->ldn[ldn].lun & 7) << 5));
+
+    scsi_device_command_phase0(dev, cdb);
+
+    uint32_t requested = 0;
+    uint32_t transferred = 0;
+
+    if (dev->phase == SCSI_PHASE_DATA_IN || dev->phase == SCSI_PHASE_DATA_OUT) {
+        uint32_t dev_avail = (dev->buffer_length > 0) ?
+                             (uint32_t)dev->buffer_length : 0;
+
+        if (scb->enable & ENABLE_PT) {
+            uint32_t n_sge = scb->buf_len / (uint32_t)sizeof(corv_sge_t);
+            uint32_t off = 0;
+            for (uint32_t i = 0; i < n_sge; i++) {
+                corv_sge_t sge;
+                dma_bm_read(scb->buf_addr + i * (uint32_t)sizeof(sge),
+                            (uint8_t *)&sge, sizeof(sge), 4);
+                requested += sge.len;
+                if (off < dev_avail) {
+                    uint32_t chunk = sge.len;
+                    if (chunk > dev_avail - off)
+                        chunk = dev_avail - off;
+                    if (dev->phase == SCSI_PHASE_DATA_IN)
+                        dma_bm_write(sge.addr, dev->sc->temp_buffer + off,
+                                     chunk, 4);
+                    else
+                        dma_bm_read(sge.addr, dev->sc->temp_buffer + off,
+                                    chunk, 4);
+                    off += chunk;
+                }
+            }
+            transferred = off;
+        } else {
+            requested = scb->buf_len;
+            uint32_t chunk = (requested < dev_avail) ? requested : dev_avail;
+            if (chunk > 0) {
+                if (dev->phase == SCSI_PHASE_DATA_IN)
+                    dma_bm_write(scb->buf_addr, dev->sc->temp_buffer, chunk, 4);
+                else
+                    dma_bm_read(scb->buf_addr, dev->sc->temp_buffer, chunk, 4);
+            }
+            transferred = chunk;
+        }
+        scsi_device_command_phase1(dev);
+    }
+
+    tsb.dev_status = dev->status;
+    tsb.residual_byte_count = (requested > transferred) ?
+                              (requested - transferred) : 0;
+    tsb.last_scb_addr = scb_addr;
+    if (scb->tsb_addr)
+        dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+
+    corv_raise_irq(c, ldn, (dev->status == SCSI_STATUS_OK) ?
+                   IRQ_TYPE_SCB_COMPLETE : IRQ_TYPE_CMD_FAIL);
+}
+
+static void
+corv_timer_callback(void *priv)
+{
+    corvette_t *c = (corvette_t *)priv;
+
+    for (int i = 0; i < CORV_LDN_MAX; i++) {
+        if (c->ldn[i].active) {
+            corv_complete_ldn(c, i);
+            break;
+        }
+    }
+
+    if (c->active_count > 0)
+        timer_advance_u64(&c->callback_timer, 50 * TIMER_USEC);
+}
+
+static void
+corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
 {
     corv_scb_t scb;
     corv_tsb_t tsb;
@@ -229,13 +348,25 @@ corv_exec_scb(corvette_t *c, int ldn, uint32_t scb_addr)
 
     /*
      * 1/2/3-Byte Concurrent Write Erratum Trap:
-     * Flag if a write < 4 bytes is issued while another LDN is active.
+     * With asynchronous timer execution, c->active_count > 0 reflects real
+     * concurrent in-flight SCBs on other LDNs.
      */
     int is_write = !(scb.enable & ENABLE_RD);
+    uint32_t write_len = scb.buf_len;
+    if (is_write && (scb.enable & ENABLE_PT)) {
+        uint32_t n_sge = scb.buf_len / (uint32_t)sizeof(corv_sge_t);
+        write_len = 0;
+        for (uint32_t i = 0; i < n_sge; i++) {
+            corv_sge_t sge;
+            dma_bm_read(scb.buf_addr + i * (uint32_t)sizeof(sge),
+                        (uint8_t *)&sge, sizeof(sge), 4);
+            write_len += sge.len;
+        }
+    }
     if (c->fault_erratum_trap && is_write &&
-        scb.buf_len > 0 && scb.buf_len < 4 && c->active_count > 0) {
+        write_len > 0 && write_len < 4 && c->active_count > 0) {
         pclog("CORVETTE ERRATUM TRAP: %u-byte write on LDN %d with %d active!\n",
-              scb.buf_len, ldn, c->active_count);
+              write_len, ldn, c->active_count);
         tsb.cmd_error = 0xff;
         if (scb.tsb_addr)
             dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
@@ -243,72 +374,13 @@ corv_exec_scb(corvette_t *c, int ldn, uint32_t scb_addr)
         return;
     }
 
-    /* Fault injection: BUSY / CHECK CONDITION */
-    if (c->fault_busy) {
-        tsb.dev_status = 0x08; /* SCSI_BUSY */
-        if (scb.tsb_addr)
-            dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
-        corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
-        return;
-    }
-    if (c->fault_check_cond) {
-        tsb.dev_status = 0x02; /* SCSI_CHECK */
-        if (scb.tsb_addr)
-            dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
-        corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
-        return;
-    }
-
-    /* Dispatch raw CDB to 86Box scsi_device_t on the mapped bus/target */
-    int bus_idx = c->separate_bus ? (c->ldn[ldn].bus & 1) : 0;
-    scsi_device_t *dev = &scsi_devices[c->bus[bus_idx]][c->ldn[ldn].target];
-    if (!scsi_device_present(dev)) {
-        tsb.cmd_error = 0x10;
-        if (scb.tsb_addr)
-            dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
-        corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
-        return;
-    }
-
+    /* Queue SCB asynchronously so concurrent in-flight SCBs & ABORT work */
+    c->ldn[ldn].pending_scb = scb;
+    c->ldn[ldn].pending_scb_addr = scb_addr;
     c->ldn[ldn].active = 1;
     c->active_count++;
-
-    scsi_device_command_phase0(dev, scb.u2.cdb);
-    if (dev->phase == SCSI_PHASE_DATA_IN || dev->phase == SCSI_PHASE_DATA_OUT) {
-        uint32_t xfer = scb.buf_len;
-        if (scb.enable & ENABLE_PT) {
-            /* Scatter-gather list */
-            uint32_t n_sge = scb.buf_len / sizeof(corv_sge_t);
-            uint32_t off = 0;
-            for (uint32_t i = 0; i < n_sge; i++) {
-                corv_sge_t sge;
-                dma_bm_read(scb.buf_addr + i * sizeof(sge),
-                            (uint8_t *)&sge, sizeof(sge), 4);
-                if (dev->phase == SCSI_PHASE_DATA_IN)
-                    dma_bm_write(sge.addr, dev->sc->temp_buffer + off, sge.len, 4);
-                else
-                    dma_bm_read(sge.addr, dev->sc->temp_buffer + off, sge.len, 4);
-                off += sge.len;
-            }
-        } else if (xfer > 0) {
-            if (dev->phase == SCSI_PHASE_DATA_IN)
-                dma_bm_write(scb.buf_addr, dev->sc->temp_buffer, xfer, 4);
-            else
-                dma_bm_read(scb.buf_addr, dev->sc->temp_buffer, xfer, 4);
-        }
-        scsi_device_command_phase1(dev);
-    }
-
-    c->ldn[ldn].active = 0;
-    c->active_count--;
-
-    tsb.dev_status = dev->status;
-    tsb.last_scb_addr = scb_addr;
-    if (scb.tsb_addr)
-        dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
-
-    corv_raise_irq(c, ldn, (dev->status == SCSI_STATUS_OK) ?
-                   IRQ_TYPE_SCB_COMPLETE : IRQ_TYPE_CMD_FAIL);
+    if (c->active_count == 1)
+        timer_set_delay_u64(&c->callback_timer, 50 * TIMER_USEC);
 }
 
 static uint8_t
@@ -369,11 +441,18 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                         c->ldn[a_ldn].mapped = 1;
                         corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_IMM_COMPLETE);
                     }
-                } else if (cmd == CMD_RESET || cmd == CMD_ABORT) {
+                } else if (cmd == CMD_ABORT) {
+                    if (ldn < CORV_LDN_MAX && c->ldn[ldn].active) {
+                        c->ldn[ldn].active = 0;
+                        if (c->active_count > 0)
+                            c->active_count--;
+                    }
+                    corv_raise_irq(c, ldn, IRQ_TYPE_IMM_COMPLETE);
+                } else if (cmd == CMD_RESET) {
                     corv_raise_irq(c, ldn, IRQ_TYPE_IMM_COMPLETE);
                 }
             } else if (req == ATTN_SCB || req == ATTN_LONG_SCB) {
-                corv_exec_scb(c, ldn, c->cir);
+                corv_submit_scb(c, ldn, c->cir);
             }
             break;
         }
@@ -381,11 +460,12 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
             uint8_t prev = c->basic_ctrl;
             c->basic_ctrl = val;
             if (val & CTRL_RESET) {
+                timer_disable(&c->callback_timer);
+                c->active_count = 0;
                 c->status = STATUS_BUSY;
                 c->irq_status = 0;
                 picintclevel(1 << c->irq, NULL);
             } else if (prev & CTRL_RESET) {
-                /* Falling edge of HW_RESET: default LDNs 0..6 + reset IRQ 0x0F */
                 memset(c->ldn, 0, sizeof(c->ldn));
                 for (int i = 0; i < 7; i++) {
                     c->ldn[i].target = i;
@@ -494,6 +574,7 @@ static void
 corv_reset(void *priv)
 {
     corvette_t *c = (corvette_t *)priv;
+    timer_disable(&c->callback_timer);
     c->status = STATUS_CMD_EMPTY;
     c->irq_status = 0;
     c->basic_ctrl = 0;
@@ -506,10 +587,8 @@ corv_init(const device_t *info)
 {
     (void)info;
     corvette_t *c = calloc(1, sizeof(corvette_t));
-    c->bus[0] = scsi_get_bus();
-    c->bus[1] = scsi_get_bus();
-    scsi_bus_set_speed(c->bus[0], 20000000.0);
-    scsi_bus_set_speed(c->bus[1], 20000000.0);
+    c->bus = scsi_get_bus();
+    scsi_bus_set_speed(c->bus, 20000000.0);
 
     c->irq = 14;
     c->adapter_id = 7;
@@ -518,9 +597,11 @@ corv_init(const device_t *info)
 
     c->pos_regs[0] = 0xfc; /* MCA ID 0x8EFC */
     c->pos_regs[1] = 0x8e;
-    c->pos_regs[4] = 0x3c; /* ID 7 + Move Mode */
-    c->pos_regs[7] = 0x08; /* Separate bus mode */
+    c->pos_regs[3] = 0xec; /* ID 7 + arb C */
+    c->pos_regs[4] = 0x3c;
+    c->pos_regs[7] = 0x08;
 
+    timer_add(&c->callback_timer, corv_timer_callback, c, 0);
     mca_add(corv_mca_read, corv_mca_write, corv_mca_feedb, corv_reset, c);
     corv_reset(c);
     return c;

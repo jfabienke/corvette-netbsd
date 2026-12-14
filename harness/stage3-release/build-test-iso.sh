@@ -5,7 +5,7 @@ set -euo pipefail
 # (with options MCAVERBOSE, SCSIDEBUG, DDB, VGA + serial console)
 # for community hardware testing on PS/2 Model 90/95 and PC Server 500.
 
-ROOT="/home/antigravity/corvette-netbsd"
+ROOT="${CORV_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 SRC="$ROOT/refs/netbsd-src"
 OBJ="$ROOT/build/obj-i386"
 TOOLS="$ROOT/build/tools-i386"
