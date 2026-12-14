@@ -16,7 +16,7 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 ## Workspace Layout
 
 - `docs/` — Hardware architecture, SCB/register programming specification, errata, and driver design (`SPEC.md`, `DRIVER_DESIGN.md`).
-- `driver/` — NetBSD `sys/dev/mca/` driver sources (`corvreg.h`, `corv_mca.c`), `corv(4)` manpage, `GENERIC_CORVETTE` / `GENERIC_CORVETTE_RS6000` configs, and `netbsd-mca-tree.patch` (including `mca32_bus_dma_tag`).
+- `driver/` — NetBSD `sys/dev/mca/` driver sources (`corvreg.h`, `corv_mca.c`), `corv(4)` manpage, `PS2_CORVETTE` / `GENERIC_CORVETTE` / `GENERIC_CORVETTE_RS6000` configs, and `netbsd-mca-tree.patch` (including `mca32_bus_dma_tag`).
 - `harness/` — Stage 1 (`stage1-spock/`), Stage 2 (`stage2-corvette/`), Stage 3 (`stage3-release/`), and self-contained host regression tests (`unit-test/run-tests.sh` covering protocol, real `corv_mca.c`, and real `scsi_corvette.c`).
 - `refs/` — Upstream reference clones/snapshots (ignored by git):
   - `refs/netbsd-src/` — NetBSD-current source tree (`NetBSD/src`)
@@ -121,8 +121,61 @@ $ qemu-system-i386 -m 128 -nographic -cdrom build/netbsd-corvette-i386.iso -boot
 [   1.0000040] mainbus0 (root)
 ```
 
+### 4. Stage 2 Full-System 86Box Validation (`S2.1`–`S2.8` ALL PASS)
+
+Executed end-to-end inside a patched Stage 2 86Box (`ibmps2_m80_type3`, i486DX-25, 32 MB RAM, `scsicard_1 = corvette` at MCA slot 3 / I/O `0x3540` / IRQ 14 / SCSI ID 7) running `NetBSD 11.99.11 (PS2_CORVETTE)` (`driver/PS2_CORVETTE`, 3.0 MB lean PS/2 MCA kernel) with three SCSI disks on `corv0`: target 0 (`sd0`, 128 MB live NetBSD rootfs), target 4 (`sd1`, 64 MB disposable disk), and Wide target 11 (`sd2`, 64 MB disposable disk).
+
+| Stage | Acceptance Criteria | Result |
+| :--- | :--- | :--- |
+| **S2.1 — Build** | Patched 86Box builds cleanly (`[1233/1233]`) and `corvette` is selectable | **PASS** |
+| **S2.2 — MCA Configuration** | POS2 enabled, I/O `0x3540`, adapter ID `0x8EFC`, host ID 7, IRQ 14 | **PASS** |
+| **S2.3 — Kernel Attachment** | `corv0`, 32-bit zero-copy DMA (`mca32_bus_dma_tag`), `scsibus0`, `sd0`/`sd1`/`sd2` detected | **PASS** |
+| **S2.4 — Read Verification** | Exact disk geometry/capacity (`disklabel`), repeatable 4 MB raw `dd \| sha256` and `/netbsd` hashes match identically | **PASS** |
+| **S2.5 — Filesystem Creation** | Disposable target 4 (`sd1`) & Wide target 11 (`sd2`) labeled (`disklabel -R`), formatted (`newfs -O 2`), mounted cleanly | **PASS** |
+| **S2.6 — Sustained I/O** | Mixed 64 KB S/G (`3.91 MB/s`), 512 B (`510 KB/s`), 4 MB copy (`3.35 MB/s`), and 1/2/3-byte writes match byte-for-byte (`cmp`/`sha256`); zero erratum traps | **PASS** |
+| **S2.7 — Multi-Target Stress** | Concurrent background R/W workers across targets 0, 4, and Wide target 11 (`CONCURRENT_RC=0/0`, `NO_CORV_ERRORS` in `dmesg`, zero starvation/timeouts) | **PASS** |
+| **S2.8 — Persistence** | Full cold power-cycle of 86Box, fresh NetBSD boot, `fsck_ffs -fy` clean (`0.0% fragmentation`) on both `sd1a` (26 files) & `sd2a` (19 files), remount, all `cksum` & `sha256` match | **PASS** |
+
+Live NetBSD 11.99.11 Stage 2 86Box serial console capture (S2.3 / S2.7 / S2.8):
+
+```text
+[   1.0000000] NetBSD 11.99.11 (PS2_CORVETTE) #0: Mon Dec 14 22:01:43 UTC 2026
+[   1.0000000] total memory = 32380 KB
+[   1.0000000] avail memory = 28564 KB
+[   1.0000030] mca0 at mainbus0
+[   1.0000030] mca0 slot 1: product 0x71d0 not configured
+[   1.0000030] edc0 at mca0: slot 2 irq 14 drq 3: IBM ESDI Fixed Disk Controller
+[   1.0000030] corv0 at mca0 slot 3 iobase 0x3540 irq 14 scsi-id 7: IBM SCSI-2 Fast/Wide (Corvette)
+[   1.0000030] corv0: GET_POS_INFO: id=0x8efc irq=14 pos4b=0x08 puns=16 luns=8 ldns=15 buses=1 conn=32-bit
+[   1.0000030] corv0: 32-bit zero-copy DMA (32 S/G segments)
+[   1.0000030] scsibus0 at corv0: 16 targets, 8 luns per target
+[   1.0115972] scsibus0: waiting 2 seconds for devices to settle...
+[   3.0209311] sd0 at scsibus0 target 0 lun 0: <86Box, 86B_HD01, 3.50> disk fixed
+[   3.0509357] sd0: 128 MB, 512 cyl, 16 head, 32 sec, 512 bytes/sect x 262144 sectors
+[   3.1013781] sd1 at scsibus0 target 4 lun 0: <86Box, 86B_HD02, 3.50> disk fixed
+[   3.1309671] sd1: 65536 KB, 256 cyl, 16 head, 32 sec, 512 bytes/sect x 131072 sectors
+[   3.1909688] sd2 at scsibus0 target 11 lun 0: <86Box, 86B_HD03, 3.50> disk fixed
+[   3.2209559] sd2: 65536 KB, 256 cyl, 16 head, 32 sec, 512 bytes/sect x 131072 sectors
+[   3.3409342] boot device: sd0
+[   3.3513878] root on sd0a dumps on sd0b
+[   3.3909400] root file system type: ffs
+
+# fsck_ffs -fy /dev/rsd1a && fsck_ffs -fy /dev/rsd2a ...
+** /dev/rsd1a
+** File system is already clean
+26 files, 20842 used, 40653 free (5 frags, 5081 blocks, 0.0% fragmentation)
+** /dev/rsd2a
+** File system is already clean
+19 files, 10670 used, 50825 free (1 frags, 6353 blocks, 0.0% fragmentation)
+S28_COLD_BOOT_PERSISTENCE_PASS
+# RC_S28_PERSIST=0
+=== 86box.log erratum/error check ===
+No erratum/error entries in 86box.log
+```
+
 ## Roadmap
 
-1. **Stage 1 (Spock Bring-Up)**: Match both Spock (`0x8EFF`/`0x8EFE`) and Corvette (`0x8EFC`) in `mca_match()` and validate `bus_dma(9)`, shared `IST_LEVEL` interrupts, dynamic LDN `ASSIGN`, and `scsipi(9)` against 86Box's `src/scsi/scsi_spock.c`.
-2. **Stage 2 (Corvette Emulation)**: Fork `scsi_spock.c` into `scsi_corvette.c` with `0x8EFC` extended POS subaddressing (`@8EFC.ADF`), 15-device Wide/Dual-Bus target space, `IM_GET_POS_INFO` (`0x1C0A`), `IM_LONG_SCB` (`0x40`), and erratum fault injection.
-3. **Stage 3 (Real Hardware Validation)**: Produce a bootable NetBSD/i386 image with `options SCSIDEBUG` diagnostic logging for community testing on PS/2 Model 90/95 and RS/6000 7012 hardware.
+1. **Stage 1 (Spock Bring-Up)** — *Completed*: Match both Spock (`0x8EFF`/`0x8EFE`) and Corvette (`0x8EFC`) in `mca_match()` and validate `bus_dma(9)`, shared `IST_LEVEL` interrupts, dynamic LDN `ASSIGN`, and `scsipi(9)`.
+2. **Stage 2 (Corvette Emulation & Full-System Validation)** — *Completed (`S2.1`–`S2.8` PASS)*: Patched 86Box with `scsi_corvette.c` (`0x8EFC`, extended POS, 16-target Wide, `IM_GET_POS_INFO`, 32-segment S/G DMA, erratum trap, round-robin LDN scheduling) and validated live NetBSD 11.99.11 boot, root-on-Corvette, `newfs`, concurrent multi-target R/W stress (targets 0/4/11), and cold-reboot `fsck_ffs` persistence.
+3. **Stage 3 (Real Hardware Validation)** — *Ready*: Boot `PS2_CORVETTE` / `netbsd-corvette-i386.iso` with `options SCSIDEBUG` diagnostic logging on physical IBM PS/2 Model 90/95 and RS/6000 7012 hardware (starting with read-only media before writable disk tests).
+

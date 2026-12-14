@@ -1,0 +1,15 @@
+# $NetBSD$
+#
+# PS2_CORVETTE -- Lean IBM PS/2 MCA kernel for IBM Corvette SCSI-2 F/W (0x8EFC)
+# and Spock (0x8EFF), built on GENERIC_PS2TINY (~3 MB footprint vs ~27 MB for
+# GENERIC_CORVETTE) for 16-64 MB PS/2 Model 80/90/95 hardware and 86Box Stage 2.
+
+include "arch/i386/conf/GENERIC_PS2TINY"
+
+options 	SCSIVERBOSE
+options 	SCSIDEBUG
+options 	DDB_ONPANIC=1
+
+# IBM Corvette / Spock MCA SCSI HBA
+corv*		at mca? slot ?
+scsibus*	at corv?
