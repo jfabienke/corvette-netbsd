@@ -1,0 +1,6 @@
+refs/
+*.o
+*.ko
+*.img
+*.iso
+build/
