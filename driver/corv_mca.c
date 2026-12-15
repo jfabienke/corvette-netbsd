@@ -165,6 +165,7 @@ struct corv_softc {
 	bool			 sc_hba_done;
 	uint8_t			 sc_hba_event;
 	bool			 sc_sync_clear_pending;
+	bool			 sc_post_fault_pending;
 
 	/* scsipi(9) state */
 	struct scsipi_adapter	 sc_adapter;
@@ -310,6 +311,7 @@ corv_poll_hba(struct corv_softc *sc, int timeout_us, uint8_t expected_event)
 				return 0;
 			if (expected_event == CORV_ISR_RESET_OK &&
 			    ev == CORV_ISR_BUS_FAULT) {
+				sc->sc_post_fault_pending = true;
 				aprint_error_dev(sc->sc_dev,
 				    "POST completed with SCSI bus/termination "
 				    "fault (ISR 0x3F); continuing\n");
@@ -335,6 +337,7 @@ corv_soft_adapter_reset_raw(struct corv_softc *sc)
 {
 	int err;
 
+	sc->sc_post_fault_pending = false;
 	err = corv_issue_cmd(sc, CORV_IMM_RESET,
 	    CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
 	if (err != 0)
@@ -348,14 +351,16 @@ corv_soft_adapter_reset_raw(struct corv_softc *sc)
 
 /*
  * Perform low-level hardware reset and drain the post-reset 0x0F (or 0x3F
- * bus-fault warning) interrupt. Leaves DMA enabled and host interrupts masked
- * on success; on failure, disables DMA and interrupts before returning.
+ * bus-fault warning, optionally followed by 0x0F if a transient bus fault
+ * clears) interrupt. Leaves DMA enabled and host interrupts masked on
+ * success; on failure, disables DMA and interrupts before returning.
  */
 static int
 corv_hw_reset_raw(struct corv_softc *sc)
 {
-	int err;
+	int err, settle;
 
+	sc->sc_post_fault_pending = false;
 	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_HW_RESET);
 	delay(50);
 	corv_write_1(sc, CORV_REG_BCR, CORV_BCR_ENABLE_DMA);
@@ -364,8 +369,28 @@ corv_hw_reset_raw(struct corv_softc *sc)
 	if (err == 0)
 		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_RESET_OK);
 
-	if (err != 0)
+	/*
+	 * If POST reported 0x3F (bus/termination fault) and a transient fault
+	 * already cleared into a queued 0x0F in the ISR FIFO, drain it now;
+	 * if 0x0F arrives asynchronously later, sc_post_fault_pending will
+	 * consume that single 0x0F in corv_intr_locked() without poisoning an
+	 * in-flight LDN 0xF command.
+	 */
+	if (err == 0 && sc->sc_post_fault_pending) {
+		for (settle = 0; settle < 100 && sc->sc_post_fault_pending;
+		    settle++) {
+			if ((corv_read_1(sc, CORV_REG_BSR) &
+			    CORV_BSR_INTR_REQ) != 0)
+				(void)corv_intr_locked(sc, NULL);
+			if (sc->sc_post_fault_pending)
+				delay(1);
+		}
+	}
+
+	if (err != 0) {
+		sc->sc_post_fault_pending = false;
 		corv_write_1(sc, CORV_REG_BCR, 0);
+	}
 	return err;
 }
 
@@ -621,6 +646,7 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 
 		if (remove_failed) {
 			corv_write_1(sc, CORV_REG_BCR, 0);
+			(void)corv_mca_isolate_slot(sc);
 			sc->sc_offline = true;
 		} else {
 			corv_write_1(sc, CORV_REG_BCR,
@@ -2334,6 +2360,12 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	corv_write_1(sc, CORV_REG_ATTN, CORV_ATTN_EOI | ldn);
 
 	if (ldn == CORV_LDN_HBA) {
+		if (event == CORV_ISR_RESET_OK && sc->sc_post_fault_pending) {
+			sc->sc_post_fault_pending = false;
+			aprint_verbose_dev(sc->sc_dev,
+			    "transient POST bus fault cleared (ISR 0x0F)\n");
+			return 1;
+		}
 		sc->sc_hba_event = event;
 		sc->sc_hba_done = true;
 		return 1;
@@ -2399,14 +2431,18 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 		    event == CORV_ISR_SCB_RETRY) {
 			if (!sc->sc_is_corvette)
 				sc->sc_ldn[ldn].ldn_abort_ack_pending = true;
-		} else if (sc->sc_is_corvette && event == CORV_ISR_CMD_FAIL &&
+		} else if (event == CORV_ISR_CMD_FAIL &&
 		    (ccb->ccb_flags & CORV_CCB_DEV_RESETTING) == 0 &&
 		    (tsb->tsb_last_scb_addr != 0 ||
 		     tsb->tsb_end_status != 0 ||
 		     tsb->tsb_dev_status != 0 ||
+		     tsb->tsb_cmd_status != 0 ||
 		     tsb->tsb_dev_error != 0 ||
-		     tsb->tsb_cmd_error != 0)) {
+		     tsb->tsb_cmd_error != 0 ||
+		     tsb->tsb_residual != 0)) {
 			/* Original SCB populated TSB before IM_ABORT arrived */
+			if (!sc->sc_is_corvette)
+				sc->sc_ldn[ldn].ldn_abort_ack_pending = true;
 		} else {
 			if (event == CORV_ISR_HW_FAIL)
 				CORV_STAT_INC(sc, dma_errors);

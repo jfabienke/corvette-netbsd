@@ -35,6 +35,11 @@ def main() -> int:
     ap.add_argument("--sock", default="/tmp/86box-fault-inject.sock")
     args = ap.parse_args()
 
+    b1_img = os.path.join(args.vm_dir, "corv-bus1-target4.img")
+    if not os.path.exists(b1_img):
+        with open(b1_img, "wb") as bf:
+            bf.truncate(64 * 1024 * 1024)
+
     emu_log = os.path.join(args.vm_dir, "86box-fault.log")
     for p in (args.sock, emu_log):
         if os.path.exists(p):

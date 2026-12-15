@@ -1095,7 +1095,19 @@ main(void)
 	corv_io_writeb(4, ATTN_EOI | 0, c);
 	printf("[PASS] E22 (H4c): Wrong-LDN EOI ignored, shared-TSB 0xF0 protected & non-HBA ASSIGN rejected\n");
 
+	/* ---- E23 (F7): Transient 0x3F -> 0x0F POST FIFO sequence on BCR hardware reset ---- */
+	c->fault_transient_post_3f = 1;
+	corv_io_writeb(5, CTRL_RESET, c);
+	corv_io_writeb(5, CTRL_DMA_ENA | CTRL_IRQ_ENA, c);
+	assert((c->status & STATUS_IRQ) && corv_io_readb(6, c) == (IRQ_TYPE_BUS_FAULT | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert((c->status & STATUS_IRQ) && corv_io_readb(6, c) == (IRQ_TYPE_NONE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(!(c->status & STATUS_IRQ));
+	c->fault_transient_post_3f = 0;
+	printf("[PASS] E23 (F7): Transient 0x3F -> 0x0F POST FIFO sequence verified across EOI\n");
+
 	corv_close(c);
-	printf("ALL 22 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
+	printf("ALL 23 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
 	return 0;
 }

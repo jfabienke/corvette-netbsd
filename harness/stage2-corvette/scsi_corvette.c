@@ -75,6 +75,7 @@ static inline uint32_t corv_le32(uint32_t v) { return v; }
 
 #define IRQ_TYPE_NONE           0x00
 #define IRQ_TYPE_SCB_COMPLETE   0x10
+#define IRQ_TYPE_BUS_FAULT      0x30
 #define IRQ_TYPE_HW_FAILURE     0x70
 #define IRQ_TYPE_IMM_COMPLETE   0xa0
 #define IRQ_TYPE_CMD_FAIL       0xc0
@@ -203,6 +204,7 @@ typedef struct {
     int      fault_busy;
     int      fault_ignore_abort;
     int      fault_ignore_dev_reset;
+    int      fault_transient_post_3f;
     int      fault_inject_live;
     uint32_t fault_t4_io_count;
 } corvette_t;
@@ -1152,10 +1154,13 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                     c->ldn[i].lun    = 0;
                     c->ldn[i].mapped = 1;
                 }
-                c->status = STATUS_CMD_EMPTY | STATUS_IRQ;
-                c->irq_status = CORV_LDN_HBA;
-                if ((c->basic_ctrl & CTRL_IRQ_ENA) && (c->pos_regs[2] & 0x01))
-                    picintlevel(1 << c->irq, &c->irq_state);
+                c->status = STATUS_CMD_EMPTY;
+                if (c->fault_transient_post_3f) {
+                    corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_BUS_FAULT);
+                    corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_NONE);
+                } else {
+                    corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_NONE);
+                }
             } else {
                 if (!(val & CTRL_DMA_ENA))
                     timer_disable(&c->callback_timer);

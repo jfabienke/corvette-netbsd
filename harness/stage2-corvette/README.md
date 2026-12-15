@@ -10,7 +10,7 @@
 - **Async `IM_LONG_SCB` (`0x40`), Fair Scheduling & Bounded S/G DMA**: Round-robin timer-driven dispatch of `Send Other SCSI Command` (`0x241F`, max 17 S/G entries, `< 16 MB` 24-bit transfer limit, even/Group CDB checks), FIFO completion queue, Rev `0x77` single-IRQ `ABORT`/`RESET` drop-on-race, LDN-validated `EOI`, non-clobbering `0xF0` `SEQ_ERR`, and persistent `uint8_t irq_state` level-triggered PIC accounting.
 - **Erratum Trap & Fault Injection**:
   - `fault_erratum_trap` (enabled by default): Traps any 1-, 2-, or 3-byte write issued while another LDN is concurrently active, logging `CORVETTE ERRATUM TRAP` and raising `IRQ_TYPE_HW_FAILURE`.
-  - `fault_check_cond` / `fault_busy` / `CORV_FAULT_INJECT=1`: Injects `SCSI_CHECK` (`0x02`), `SCSI_BUSY` (`0x08`), and one-shot live timeout/abort hangs.
+  - `fault_check_cond` / `fault_busy` / `fault_transient_post_3f` / `CORV_FAULT_INJECT=1`: Injects `SCSI_CHECK` (`0x02`), `SCSI_BUSY` (`0x08`), `0x3F → 0x0F` transient POST bus-fault sequences, and one-shot live timeout/abort hangs.
 
 ## Integrating into Upstream `86Box` (`refs/86Box/`)
 1. Copy (or symlink) `scsi_corvette.c` to `src/scsi/scsi_corvette.c` and `scsi_corvette.h` to `src/include/86box/scsi_corvette.h` (matching `#include <86box/scsi_corvette.h>`).
@@ -18,4 +18,4 @@
    ```bash
    git -C refs/86Box apply ../../harness/stage2-corvette/86box-corvette.patch
    ```
-3. Run the automated hardened Stage 2 acceptance and fault-injection suites (`python3 harness/stage2-corvette/vm/run_stage2_acceptance.py` and `python3 harness/stage2-corvette/vm/run_fault_inject.py`), or boot the verified `PS2_CORVETTE` ISO (`build/netbsd-corvette-ps2_corvette-i386.iso`).
+3. Run the automated hardened Stage 2 dual-bus acceptance (`scsibus0` targets 0, 4, 11 + External Bus 1 `scsibus1` target 4) and fault-injection suites (`python3 harness/stage2-corvette/vm/run_stage2_acceptance.py` and `python3 harness/stage2-corvette/vm/run_fault_inject.py`), or boot the verified `PS2_CORVETTE` ISO (`build/netbsd-corvette-ps2_corvette-i386.iso`).

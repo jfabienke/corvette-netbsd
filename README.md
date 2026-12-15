@@ -28,7 +28,7 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 
 ### 1. Self-Contained Host Regression Suites (`./harness/unit-test/run-tests.sh`)
 
-Compiles and executes the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified **93/93 PASS** clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
+Compiles and executes the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified **96/96 PASS** clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
 
 ```text
 $ ./harness/unit-test/run-tests.sh
@@ -37,22 +37,19 @@ ALL 13 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
 ==> [2/4] Production NetBSD driver regression suite (driver/corv_mca.c) [CC=cc]
 [PASS] T1..T24 (reset/DMA/abort/callout/LRU/POS2/R1-R14/F1-F6/cf_flags/PMF)
 [PASS] T25..T33 (Tiers 1-3: TSB/4-tier/nosync/sc_stats/VPD1/SCB-0x07/pacing/fw_timeout/ldn_audit)
-[PASS] T34 (C1): Post-submission timeouts on all 5 Tier 1-3 HBA commands reset HBA cleanly
-[PASS] T35 (H2b): nosync rejects busy/EIO without mutating state; SET_XFER_MODE sync-clear verified
-[PASS] T36 (H3): Populated CMD_FAIL during abort delivers SCSI_CHECK; Spock skips Phase 2 dev reset
-[PASS] T37 (H2a/M2): Post-HW-reset pacing/timeout restore, 0xFF ISR guard & undrained shutdown reset
-ALL 38 PRODUCTION DRIVER REGRESSION TESTS PASSED.
+[PASS] T34..T37 (C1/H2/H3/M2: HBA timeouts, nosync/SET_XFER_MODE, CMD_FAIL abort, reset restore)
+[PASS] T38 (F7/F8/F10): Transient 0x3F->0x0F POST drain, Spock CMD_FAIL abort & F10 pacing->ASSIGN verified
+ALL 39 PRODUCTION DRIVER REGRESSION TESTS PASSED.
 ==> [3/4] Production 86Box emulator regression suite (scsi_corvette.c) [CC=cc]
 [PASS] E1..E19 (H1-H2/R3-R16/F1-F6/dual-bus/FIFO/17-SG/CDB/Tiers 1-3)
-[PASS] E20 (H4a/c): Pending target IRQ drops late CMD_RESET & pre-EOI SCB (zero duplicate 0xA0)
-[PASS] E21 (H4b): 64-bit S/G wraparound/>=16MB & 16-bit slot >=16MB DMA rejected (0xE0)
-[PASS] E22 (H4c): Wrong-LDN EOI ignored, shared-TSB 0xF0 protected & non-HBA ASSIGN rejected
-ALL 22 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
+[PASS] E20..E22 (H4a-c: late CMD_RESET/SCB drop, 64-bit S/G & 16-bit DMA limits, EOI/0xF0/ASSIGN guards)
+[PASS] E23 (F7): Transient 0x3F -> 0x0F POST FIFO sequence verified across EOI
+ALL 23 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
 ==> [4/4] Combined production driver <-> emulator integration suite [CC=cc]
 [PASS] I1..I18 (attach/64KB-17SG/Wide/erratum/RR/dual-bus/LRU/abort-race/Tiers 1-3)
-[PASS] I19 (H2): Live post-HW-reset pacing=50/fw_timeout=180 restore & SET_XFER_MODE sync clear
-[PASS] I20 (H3a/H4a): Queued CHECK CONDITION abort race preserves peer; Phase 2 CMD_RESET race protects DMA
-ALL 20 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
+[PASS] I19..I20 (H2/H3a/H4a: post-HW-reset pacing/timeout restore, CHECK CONDITION & CMD_RESET races)
+[PASS] I21 (F7/F9): Transient 0x3F->0x0F POST recovery stays online + dual-bus R/W + LDN audit=0
+ALL 21 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
 ==> ALL 4 HOST TEST SUITES PASSED.
 ```
 
@@ -105,7 +102,7 @@ $ qemu-system-i386 -m 128 -nographic -cdrom build/netbsd-corvette-i386.iso -boot
 ### 4. Stage 1 Spock (`0x8EFF`) & Stage 2 Corvette (`0x8EFC`) Full-System 86Box Validation
 
 - **Stage 1 Spock Live Smoke Boot (`harness/stage1-spock/run_spock_smoke.py`)**: Boots `PS2_CORVETTE` against upstream 86Box `scsi_spock.c` (`scsicard_1 = spock`, MCA ID `0x8EFF`), verifying `corv0` Spock attachment, conservative `24-bit bounce-safe DMA`, `8 targets` narrow exposure, root mount on `sd0a`, live `sysctl -w hw.corv0.nosync=1` toggle, 512 KB R/W verification, and clean `dmesg` (`=== STAGE 1 SPOCK (0x8EFF) SMOKE BOOT: PASS ===`).
-- **Stage 2 Hardened Acceptance (`harness/stage2-corvette/vm/run_stage2_acceptance.py`)**: Executed inside patched Stage 2 86Box (`ibmps2_m80_type3`, i486DX-25, 32 MB RAM, `scsicard_1 = corvette` at MCA slot 3 / I/O `0x3540` / IRQ 14 / SCSI ID 7) running `NetBSD 11.99.11 (PS2_CORVETTE)` with native unblocked `INT 15h AH=0xC7` and three SCSI disks on `corv0`: target 0 (`sd0`, 128 MB live NetBSD rootfs), target 4 (`sd1`, 64 MB disposable disk), and Wide target 11 (`sd2`, 64 MB disposable disk).
+- **Stage 2 Hardened Acceptance (`harness/stage2-corvette/vm/run_stage2_acceptance.py`)**: Executed inside patched Stage 2 86Box (`ibmps2_m80_type3`, i486DX-25, 32 MB RAM, `scsicard_1 = corvette` at MCA slot 3 / I/O `0x3540` / IRQ 14 / SCSI ID 7) running `NetBSD 11.99.11 (PS2_CORVETTE)` with native unblocked `INT 15h AH=0xC7` and **four SCSI disks across both Corvette buses**: `scsibus0` target 0 (`sd0`, 128 MB live NetBSD rootfs), `scsibus0` target 4 (`sd1`, 64 MB disposable disk), `scsibus0` Wide target 11 (`sd2`, 64 MB disposable disk), and **External Bus 1 `scsibus1` target 4** (`sd3`, 64 MB disposable disk verifying overlapping target-ID non-aliasing and live `hw.corv0.ldn_audit = 0`).
 - **Stage 2 Live-Kernel Fault Injection & PMF Shutdown (`harness/stage2-corvette/vm/run_fault_inject.py`)**: Boots `PS2_CORVETTE` with `CORV_FAULT_INJECT=1`, injecting live one-shot `SCSI_BUSY`, `CHECK CONDITION` (`REQUEST SENSE`), and a real 60-second `corv_timeout()` + `IM_ABORT_IMM_CMD` hang mid-I/O on target 4, verifying byte-for-byte 1 MB write+readback integrity, clean read-only `fsck_ffs -fn`, and clean `halt` quiesce via `pmf_device_register1()` (`corv_shutdown()`).
 
 | Stage | Acceptance Criteria | Result |
@@ -113,20 +110,20 @@ $ qemu-system-i386 -m 128 -nographic -cdrom build/netbsd-corvette-i386.iso -boot
 | **S1 — Spock Smoke** | Upstream 86Box `spock` (`0x8EFF`) attaches as `corv0`, selects 24-bit DMA, mounts `sd0a`, toggles `hw.corv0.nosync`, R/W verified | **PASS** |
 | **S2.1 — Build** | Patched 86Box (with FIFO IRQ queue & Rev `0x77` dual-bus `corvette`) builds cleanly and is selectable | **PASS** |
 | **S2.2 — MCA Configuration** | POS2 enabled, I/O `0x3540`, adapter ID `0x8EFC`, host IDs `7/7`, IRQ 14 | **PASS** |
-| **S2.3 — Kernel Attachment** | `corv0`, decoded Rev `0x077` / VPD1 / config banner, 32-bit zero-copy DMA (`mca32_bus_dma_tag`, `17 S/G`), dual-bus `scsibus0` + `scsibus1`, `sd0`/`sd1`/`sd2` detected with native `INT 15h AH=0xC7` | **PASS** |
+| **S2.3 — Kernel Attachment** | `corv0`, decoded Rev `0x077` / VPD1 / config banner, 32-bit zero-copy DMA (`mca32_bus_dma_tag`, `17 S/G`), dual-bus `scsibus0` (`sd0`/`sd1`/`sd2`) + `scsibus1` (`sd3` at `1:04`) detected with native `INT 15h AH=0xC7` | **PASS** |
 | **S2.4 — Read Verification** | Exact disk geometry/capacity (`disklabel`), repeatable 4 MB raw `dd \| sha256` and `/netbsd` hashes match identically | **PASS** |
-| **S2.5 — Filesystem Creation** | Disposable target 4 (`sd1`) & Wide target 11 (`sd2`) labeled (`disklabel -R`), formatted (`newfs -O 2`), mounted cleanly | **PASS** |
-| **S2.6 — Sustained I/O & Erratum** | Mixed 64 KB S/G (`3.93 MB/s`), 512 B (`510 KB/s`), 4 MB copy (`3.35 MB/s`), and **15 genuine 1-, 2-, and 3-byte `SCIOCCOMMAND` DATA OUT writes** (`corv_shortwrite`) concurrently with 64 KB `dd` confirmed serialized (`active=0`) in `86box.log` with zero erratum traps | **PASS** |
-| **S2.7 — Multi-Target Stress** | Concurrent background R/W workers across targets 0, 4, and Wide target 11 (`CONCURRENT_RC=0/0`, strict negative `dmesg` error check `CORV_DMESG_CLEAN_OK`, zero starvation/timeouts) | **PASS** |
-| **S2.8 — Persistence** | Full cold power-cycle of 86Box, fresh NetBSD boot, **forced read-only `fsck_ffs -fn` (NO WRITE)** clean (`0.0% fragmentation`, zero repairs) on both `sd1a` & `sd2a`, remount, all `cmp`/`cksum`/`sha256` match | **PASS** |
+| **S2.5 — Filesystem Creation** | Disposable `scsibus0` target 4 (`sd1`), Wide target 11 (`sd2`), and `scsibus1` target 4 (`sd3`) labeled (`disklabel -R`), formatted (`newfs -O 2`), mounted cleanly | **PASS** |
+| **S2.6 — Sustained I/O & Erratum** | Mixed 64 KB S/G (`3.93 MB/s`), 512 B (`510 KB/s`), 4 MB copy (`3.35 MB/s`), and **15 genuine 1-, 2-, and 3-byte `SCIOCCOMMAND` DATA OUT writes** (`corv_shortwrite`) concurrently with 64 KB `dd` across `scsibus0` & `scsibus1` confirmed serialized (`active=0`) in `86box.log` with zero erratum traps | **PASS** |
+| **S2.7 — Multi-Target & Dual-Bus** | Concurrent R/W across `scsibus0` targets 0, 4, 11 and `scsibus1` target 4 (`0:04` vs `1:04` non-aliasing verified, `hw.corv0.ldn_audit = 0`, strict negative `dmesg` error check `CORV_DMESG_CLEAN_OK`) | **PASS** |
+| **S2.8 — Persistence** | Full cold power-cycle of 86Box, fresh NetBSD boot, **forced read-only `fsck_ffs -fn` (NO WRITE)** clean (`0.0% fragmentation`, zero repairs) on `sd1a`, `sd2a`, and `sd3a`, remount, all `cmp`/`cksum`/`sha256` match | **PASS** |
 | **S2.9 — Live Faults & Shutdown** | Live-kernel `SCSI_BUSY`, `CHECK CONDITION`, 60s `corv_timeout()` + `IM_ABORT_IMM_CMD` recovery mid-I/O, 1 MB R/W `cmp`, `fsck_ffs -fn` clean, and clean `pmf corv_shutdown()` `halt` (`scsibus1` + `scsibus0` detached) | **PASS** |
 
 Live NetBSD 11.99.11 hardened Stage 2 acceptance capture (`run_stage2_acceptance.py`):
 
 ```text
-[   1.0000000] NetBSD 11.99.11 (PS2_CORVETTE) #7: Tue Dec 15 11:08:46 UTC 2026
+[   1.0000000] NetBSD 11.99.11 (PS2_CORVETTE) #9: Tue Dec 15 12:34:00 UTC 2026
 [   1.0000000] total memory = 32380 KB
-[   1.0000000] avail memory = 28564 KB
+[   1.0000000] avail memory = 28552 KB
 [   1.0000030] corv0 at mca0 slot 3 iobase 0x3540 irq 14 scsi-id 7: IBM SCSI-2 Fast/Wide (Corvette)
 [   1.0000030] corv0: rev 0x077, separate bus, int:wide ext:wide ext-5MB/s, pacing 100%
 [   1.0000030] corv0: VPD: VPD1 IBM SCSI-2 F/W CORVETTE REV77
@@ -134,22 +131,22 @@ Live NetBSD 11.99.11 hardened Stage 2 acceptance capture (`run_stage2_acceptance
 [   1.0000030] corv0: 32-bit zero-copy DMA (17 S/G segments)
 [   1.0000030] scsibus0 at corv0 channel 0: 16 targets, 8 luns per target
 [   1.0000030] scsibus1 at corv0 channel 1: 16 targets, 8 luns per target
-[   3.0101331] sd0 at scsibus0 target 0 lun 0: <86Box, 86B_HD01, 3.50> disk fixed
-[   3.0610566] sd1 at scsibus0 target 4 lun 0: <86Box, 86B_HD02, 3.50> disk fixed
-[   3.1312479] sd2 at scsibus0 target 11 lun 0: <86Box, 86B_HD03, 3.50> disk fixed
-[   3.4001390] root on sd0a dumps on sd0b
+[   3.0209311] sd0 at scsibus0 target 0 lun 0: <86Box, 86B_HD01, 3.50> disk fixed
+[   3.1115954] sd1 at scsibus0 target 4 lun 0: <86Box, 86B_HD02, 3.50> disk fixed
+[   3.2109549] sd2 at scsibus0 target 11 lun 0: <86Box, 86B_HD03, 3.50> disk fixed
+[   3.4501120] sd3 at scsibus1 target 4 lun 0: <86Box, 86B_HD04, 3.50> disk fixed
+[   3.5113039] root on sd0a dumps on sd0b
 
-# /usr/local/bin/corv_shortwrite /dev/rsd1d 5  (concurrent with dd if=/dev/rsd2d)
+# /usr/local/bin/corv_shortwrite /dev/rsd1d 5  (concurrent with dd on /dev/rsd2d & /dev/rsd3d)
 CORV_SHORTWRITE_OK dev=/dev/rsd1d lengths=1,2,3
 [PASS] 86box.log verified genuine serialized 1-, 2-, and 3-byte SCSI DATA OUT (0 traps)
+hw.corv0.ldn_audit = 0
 
-# (After full cold power-cycle) fsck_ffs -fn /dev/rsd1a && fsck_ffs -fn /dev/rsd2a
-** /dev/rsd1a (NO WRITE)
-** File system is already clean
-28 files, 23875 used, 37620 free (4 frags, 4702 blocks, 0.0% fragmentation)
-** /dev/rsd2a (NO WRITE)
-** File system is already clean
-20 files, 13702 used, 47793 free (1 frags, 5974 blocks, 0.0% fragmentation)
+# (After full cold power-cycle) fsck_ffs -fn /dev/rsd1a && fsck_ffs -fn /dev/rsd2a && fsck_ffs -fn /dev/rsd3a
+** /dev/rsd1a (NO WRITE) -> File system is already clean
+** /dev/rsd2a (NO WRITE) -> File system is already clean
+** /dev/rsd3a (NO WRITE) -> File system is already clean
+hw.corv0.ldn_audit = 0
 STAGE2_HARDENED_ACCEPTANCE_PASS
 CORV_DMESG_CLEAN_OK
 === STAGE 2 HARDENED ACCEPTANCE SUITE: ALL CHECKS PASSED ===

@@ -78,12 +78,15 @@ if [ ! -x "$MAKEFS" ]; then
 fi
 
 if [ -x "$NBMAKE" ]; then
-    echo "==> Building patched /boot (biosboot with INT 15h AH=0xC7 fix)..."
-    (
-        cd "$SRC/sys/arch/i386/stand"
-        "$NBMAKE" obj >/dev/null
-        "$NBMAKE" -j "$NPROC" dependall >/dev/null
-    )
+    if { [ ! -f "$BOOTLOADER" ] && [ ! -f "$INTREE_BOOTLOADER" ]; } || \
+       { [ -f "$BOOTLOADER" ] && [ "$SRC/sys/arch/i386/stand/lib/getextmemx.c" -nt "$BOOTLOADER" ]; }; then
+        echo "==> Building patched /boot (biosboot with INT 15h AH=0xC7 fix)..."
+        (
+            cd "$SRC/sys/arch/i386/stand"
+            "$NBMAKE" obj >/dev/null
+            "$NBMAKE" -j "$NPROC" dependall >/dev/null
+        )
+    fi
 fi
 
 if [ ! -f "$BOOTXX" ]; then

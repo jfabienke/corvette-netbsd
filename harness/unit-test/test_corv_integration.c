@@ -44,6 +44,7 @@ extern int emu_dma_pacing_count(void);
 extern int emu_get_ldn_map_count(void);
 extern uint8_t emu_get_pacing_factor(void);
 extern uint16_t emu_get_global_timeout(void);
+extern void emu_set_fault_transient_post_3f(int en);
 extern void emu_perturb_ldn(int ldn, int mapped, int bus, int target, int lun);
 extern void emu_set_separate_bus(int en);
 extern void emu_set_bus1_adapter_id(int id);
@@ -1317,12 +1318,44 @@ main(void)
 	assert(xs_high.error == XS_TIMEOUT && !sc.sc_ldn[1].ldn_busy);
 	printf("[PASS] I20 (H3a/H4a): Queued CHECK CONDITION abort race preserves peer; Phase 2 CMD_RESET race protects DMA\n");
 
+	/* ---- I21 (F7): Live transient 0x3F -> 0x0F POST sequence during BCR reset recovers online + dual-bus I/O ---- */
+	emu_set_fault_transient_post_3f(1);
+	mutex_enter(&sc.sc_lock);
+	corv_hba_reset_locked(&sc, CORV_LDN_HBA);
+	mutex_exit(&sc.sc_lock);
+	emu_set_fault_transient_post_3f(0);
+	assert(!sc.sc_offline && !sc.sc_post_fault_pending);
+
+	/* Verify immediate I/O on BOTH scsibus0 (target 4) and scsibus1 (target 4) after 0x3F -> 0x0F recovery */
+	xs_low.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	drive_async_completion(&sc);
+	assert(xs_low.error == XS_NOERROR);
+
+	struct scsipi_xfer xs_b1;
+	memset(&xs_b1, 0, sizeof(xs_b1));
+	xs_b1.xs_periph = &p_b1_t4;
+	xs_b1.xs_control = XS_CTL_DATA_IN;
+	xs_b1.cmdlen = 10;
+	xs_b1.cmd[0] = 0x28;
+	xs_b1.cmd[8] = 1;
+	xs_b1.data = buf_b;
+	xs_b1.datalen = 512;
+	corv_scsipi_request(&sc.sc_chan[1], ADAPTER_REQ_RUN_XFER, &xs_b1);
+	drive_async_completion(&sc);
+	assert(xs_b1.error == XS_NOERROR);
+	int post_mismatches = -1;
+	mutex_enter(&sc.sc_lock);
+	assert(corv_audit_ldn_map_locked(&sc, &post_mismatches) == 0 && post_mismatches == 0);
+	mutex_exit(&sc.sc_lock);
+	printf("[PASS] I21 (F7/F9): Transient 0x3F->0x0F POST recovery stays online + dual-bus R/W + LDN audit=0\n");
+
 	/* Cleanup allocated stub DMA maps */
 	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
 	for (i = 0; i < CORV_LDN_MAX; i++)
 		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
 	emu_close();
 
-	printf("ALL 20 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	printf("ALL 21 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
 	return 0;
 }

@@ -327,6 +327,7 @@ void emu_set_ldn_hung(int ldn, int hung) {
 }
 void emu_set_fault_ignore_abort(int en) { g_corv->fault_ignore_abort = en; }
 void emu_set_fault_ignore_dev_reset(int en) { g_corv->fault_ignore_dev_reset = en; }
+void emu_set_fault_transient_post_3f(int en) { g_corv->fault_transient_post_3f = en; }
 int emu_get_sync_negotiated(int bus, int target) {
 	if (bus < 0 || bus >= 2 || target < 0 || target >= 16)
 		return 0;

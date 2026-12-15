@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -135,6 +136,13 @@ def main() -> int:
     ap.add_argument("--log", default="build/stage2-vm/acceptance.log")
     args = ap.parse_args()
 
+    shutil.copyfile("harness/stage2-corvette/vm/86box.cfg",
+                    os.path.join(args.vm_dir, "86box.cfg"))
+    b1_img = os.path.join(args.vm_dir, "corv-bus1-target4.img")
+    if not os.path.exists(b1_img):
+        with open(b1_img, "wb") as bf:
+            bf.truncate(64 * 1024 * 1024)
+
     emu_log = os.path.join(args.vm_dir, "86box.log")
     for p in (args.sock, emu_log):
         if os.path.exists(p):
@@ -170,52 +178,86 @@ def main() -> int:
         proc.terminate()
         raise RuntimeError(f"86Box did not create socket {args.sock}")
 
-    # Phase 1: Boot, run concurrent real 1/2/3-byte SCIOCCOMMAND + dd + clean unmount
+    # Phase 1: Boot, run concurrent real 1/2/3-byte SCIOCCOMMAND + dual-bus R/W + clean unmount
     proc = launch_vm()
     try:
         r = Stage2Runner(args.sock, args.log)
-        boot1 = r.boot_to_shell("BOOT 1: Native AH=C7 + Real 1/2/3B SCIOCCOMMAND Erratum Test")
+        boot1 = r.boot_to_shell("BOOT 1: Native AH=C7 + Dual-Bus scsibus0/1 + 1/2/3B SCIOCCOMMAND")
         for needle in (
             "total memory = 32380 KB",
             "corv0 at mca0 slot 3 iobase 0x3540 irq 14 scsi-id 7",
             "corv0: 32-bit zero-copy DMA (17 S/G segments)",
+            "scsibus0 at corv0 channel 0: 16 targets, 8 luns per target",
+            "scsibus1 at corv0 channel 1: 16 targets, 8 luns per target",
             "sd0 at scsibus0 target 0 lun 0",
             "sd1 at scsibus0 target 4 lun 0",
             "sd2 at scsibus0 target 11 lun 0",
+            "sd3 at scsibus1 target 4 lun 0",
         ):
             if needle not in boot1:
                 raise RuntimeError(f"Missing expected boot line: {needle}")
 
-        # Verify read-only fsck_ffs -fn on existing S2.7 filesystems first
-        rc, _ = r.run_sh("fsck_ffs -fn /dev/rsd1a && fsck_ffs -fn /dev/rsd2a", "PRE_FSCK_FN")
-        if rc != 0:
+        # Initialize sd3 (External Bus 1, Target 4) on first run, preen any prior
+        # interrupted mount flag, then verify strict read-only fsck_ffs -fn on all 3
+        rc, out = r.run_sh(
+            "if ! fsck_ffs -fn /dev/rsd3a 2>&1 | grep -q 'Phase 5 - Check Cyl groups'; then "
+            "disklabel sd1 > /tmp/dl3 && disklabel -R -r sd3 /tmp/dl3 && "
+            "newfs -O 2 /dev/rsd3a >/dev/null; fi && "
+            "fsck_ffs -p /dev/rsd1a /dev/rsd2a /dev/rsd3a >/dev/null && "
+            "fsck_ffs -fn /dev/rsd1a && fsck_ffs -fn /dev/rsd2a && fsck_ffs -fn /dev/rsd3a",
+            "PRE_FSCK_FN",
+            max_steps=180,
+        )
+        if rc != 0 or out.count("** File system is already clean") < 3:
             raise RuntimeError(f"Pre-test read-only fsck_ffs -fn failed (rc={rc})")
 
-        # Run genuine 1/2/3-byte SCIOCCOMMAND DATA OUT writes concurrently with raw 64 KB reads
+        # Run genuine 1/2/3-byte SCIOCCOMMAND DATA OUT writes concurrently with raw 64 KB reads across buses
         rc, out = r.run_sh(
-            "(dd if=/dev/rsd2d of=/dev/null bs=65536 count=64 2>/dev/null) & PID_DD=$!; "
+            "(dd if=/dev/rsd2d of=/dev/null bs=65536 count=64 2>/dev/null) & PID_DD2=$!; "
+            "(dd if=/dev/rsd3d of=/dev/null bs=65536 count=64 2>/dev/null) & PID_DD3=$!; "
             "/usr/local/bin/corv_shortwrite /dev/rsd1d 5; RC_SW=$?; "
-            "wait $PID_DD; RC_DD=$?; "
-            "test $RC_SW -eq 0 && test $RC_DD -eq 0",
+            "wait $PID_DD2; RC_DD2=$?; wait $PID_DD3; RC_DD3=$?; "
+            "test $RC_SW -eq 0 && test $RC_DD2 -eq 0 && test $RC_DD3 -eq 0",
             "REAL_SHORTWRITE_CONCURRENT",
             max_steps=180,
         )
         if rc != 0 or "CORV_SHORTWRITE_OK" not in out:
             raise RuntimeError(f"Real 1/2/3-byte SCIOCCOMMAND test failed (rc={rc})")
 
-        # Mount, verify checksums, do a fresh 64 KB write + sync + clean unmount
+        # Mount all 3 disks (scsibus0 t4 & t11 + scsibus1 t4), verify non-aliasing & live ldn_audit
         rc, _ = r.run_sh(
-            "mount /dev/sd1a /mnt && mount /dev/sd2a /mnt2 && "
+            "mkdir -p /tmp/mnt3 && "
+            "mount /dev/sd1a /mnt && mount /dev/sd2a /mnt2 && mount /dev/sd3a /tmp/mnt3 && "
             "dd if=/netbsd of=/mnt/r18_verify.bin bs=65536 && "
-            "dd if=/netbsd of=/mnt2/r18_verify.bin bs=65536 && "
-            "cmp /netbsd /mnt/r18_verify.bin && cmp /netbsd /mnt2/r18_verify.bin && "
-            "sha256 /mnt/r18_verify.bin /mnt2/r18_verify.bin > /mnt/r18_sha.txt && "
-            "sync && umount /mnt && umount /mnt2 && sync",
-            "R18_WRITE_SYNC",
+            "dd if=/netbsd of=/mnt2/r18_verify.bin bs=65536",
+            "R18_WRITE_B0",
             max_steps=180,
         )
         if rc != 0:
-            raise RuntimeError(f"R18 write+sync failed (rc={rc})")
+            raise RuntimeError(f"Bus 0 write failed (rc={rc})")
+
+        rc, _ = r.run_sh(
+            "{ printf 'CORV_BUS1_TARGET4_DISTINCT_HEADER\\n'; cat /netbsd; } > /tmp/mnt3/bus1_t4.bin && "
+            "cmp /netbsd /mnt/r18_verify.bin && cmp /netbsd /mnt2/r18_verify.bin && "
+            "! cmp -s /mnt/r18_verify.bin /tmp/mnt3/bus1_t4.bin && "
+            "tail -c +35 /tmp/mnt3/bus1_t4.bin | cmp - /netbsd",
+            "R18_WRITE_B1",
+            max_steps=180,
+        )
+        if rc != 0:
+            raise RuntimeError(f"Bus 1 write / non-aliasing check failed (rc={rc})")
+
+        rc, out = r.run_sh(
+            "sha256 /mnt/r18_verify.bin /mnt2/r18_verify.bin > /mnt/r18_sha.txt && "
+            "sha256 /tmp/mnt3/bus1_t4.bin > /tmp/mnt3/bus1_sha.txt && "
+            "sysctl hw.corv0.ldn_audit && "
+            "sync && umount /mnt && umount /mnt2 && umount /tmp/mnt3 && "
+            "rm -rf /tmp/dl3 /tmp/mnt3 && sync && mount -u -r /",
+            "R18_SYNC_AUDIT",
+            max_steps=180,
+        )
+        if rc != 0 or "hw.corv0.ldn_audit = 0" not in out:
+            raise RuntimeError(f"Dual-bus R18 sync / ldn_audit failed (rc={rc})")
 
         check_dmesg_clean(r, "BOOT1_DMESG_CLEAN")
         r.close()
@@ -240,22 +282,49 @@ def main() -> int:
     proc = launch_vm()
     try:
         r = Stage2Runner(args.sock, args.log + ".cold")
-        r.boot_to_shell("BOOT 2: Cold Power-Cycle + Forced Read-Only fsck_ffs -fn")
-        rc, out = r.run_sh(
-            "fsck_ffs -fn /dev/rsd1a && fsck_ffs -fn /dev/rsd2a && "
-            "mount /dev/sd1a /mnt && mount /dev/sd2a /mnt2 && "
-            "cmp /netbsd /mnt/r18_verify.bin && cmp /netbsd /mnt2/r18_verify.bin && "
-            "sha256 /mnt/r18_verify.bin /mnt2/r18_verify.bin > /tmp/r18_sha_cold.txt && "
-            "cmp /mnt/r18_sha.txt /tmp/r18_sha_cold.txt && "
-            "cksum /mnt/t4_*.bin > /tmp/t4_ck.txt && cmp /mnt/s27_cksum.txt /tmp/t4_ck.txt && "
-            "cksum /mnt2/t11_*.bin > /tmp/t11_ck.txt && cmp /mnt2/s27_cksum.txt /tmp/t11_ck.txt && "
-            "echo STAGE2_HARDENED_ACCEPTANCE_PASS && "
-            "umount /mnt && umount /mnt2 && sync",
-            "COLD_FSCK_FN_PERSIST",
+        r.boot_to_shell("BOOT 2: Cold Power-Cycle + Forced Read-Only fsck_ffs -fn (scsibus0 + scsibus1)")
+        rc, fsck_out = r.run_sh(
+            "fsck_ffs -fn /dev/rsd1a && fsck_ffs -fn /dev/rsd2a && fsck_ffs -fn /dev/rsd3a",
+            "COLD_FSCK_FN",
             max_steps=180,
         )
-        if rc != 0 or "STAGE2_HARDENED_ACCEPTANCE_PASS" not in out:
-            raise RuntimeError(f"Cold boot read-only fsck_ffs -fn / persistence failed (rc={rc})")
+        if rc != 0 or fsck_out.count("** File system is already clean") < 3:
+            raise RuntimeError(f"Cold boot read-only fsck_ffs -fn failed (rc={rc})")
+
+        rc, _ = r.run_sh(
+            "mkdir -p /tmp/mnt3 && "
+            "mount /dev/sd1a /mnt && mount /dev/sd2a /mnt2 && mount /dev/sd3a /tmp/mnt3 && "
+            "cmp /netbsd /mnt/r18_verify.bin && cmp /netbsd /mnt2/r18_verify.bin && "
+            "! cmp -s /mnt/r18_verify.bin /tmp/mnt3/bus1_t4.bin && "
+            "tail -c +35 /tmp/mnt3/bus1_t4.bin | cmp - /netbsd",
+            "COLD_CMP",
+            max_steps=180,
+        )
+        if rc != 0:
+            raise RuntimeError(f"Cold boot dual-bus cmp failed (rc={rc})")
+
+        rc, _ = r.run_sh(
+            "sha256 /mnt/r18_verify.bin /mnt2/r18_verify.bin > /tmp/r18_sha_cold.txt && "
+            "cmp /mnt/r18_sha.txt /tmp/r18_sha_cold.txt && "
+            "sha256 /tmp/mnt3/bus1_t4.bin > /tmp/bus1_sha_cold.txt && "
+            "cmp /tmp/mnt3/bus1_sha.txt /tmp/bus1_sha_cold.txt && "
+            "cksum /mnt/t4_*.bin > /tmp/t4_ck.txt && cmp /mnt/s27_cksum.txt /tmp/t4_ck.txt && "
+            "cksum /mnt2/t11_*.bin > /tmp/t11_ck.txt && cmp /mnt2/s27_cksum.txt /tmp/t11_ck.txt",
+            "COLD_DIGESTS",
+            max_steps=180,
+        )
+        if rc != 0:
+            raise RuntimeError(f"Cold boot digest verification failed (rc={rc})")
+
+        rc, out = r.run_sh(
+            "sysctl hw.corv0.ldn_audit && echo STAGE2_HARDENED_ACCEPTANCE_PASS && "
+            "umount /mnt && umount /mnt2 && umount /tmp/mnt3 && "
+            "rm -rf /tmp/*_cold.txt /tmp/*_ck.txt /tmp/mnt3 && sync && mount -u -r /",
+            "COLD_AUDIT_UMOUNT",
+            max_steps=180,
+        )
+        if rc != 0 or "STAGE2_HARDENED_ACCEPTANCE_PASS" not in out or "hw.corv0.ldn_audit = 0" not in out:
+            raise RuntimeError(f"Cold boot ldn_audit / unmount failed (rc={rc})")
 
         check_dmesg_clean(r, "BOOT2_DMESG_CLEAN")
         r.close()

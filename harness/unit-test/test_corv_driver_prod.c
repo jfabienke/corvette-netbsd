@@ -194,6 +194,8 @@ static struct {
 	int assign_set_count;
 	uint32_t last_assign_cir;
 	bool reset_bus_fault_3f;
+	bool reset_transient_3f_0f;
+	bool reset_late_0f_before_remove;
 	uint8_t *pos_target_buf;
 	const uint8_t *pos_resp_data;
 	size_t pos_resp_len;
@@ -371,7 +373,15 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 		} else if (prev & 0x80) {
 			if (!g_hw.fail_hw_reset) {
 				g_hw.bsr = 0x04;
-				hw_push_isr(g_hw.reset_bus_fault_3f ? 0x3f : 0x0f);
+				if (g_hw.reset_transient_3f_0f) {
+					hw_push_isr(0x3f);
+					hw_push_isr(0x0f);
+				} else if (g_hw.reset_late_0f_before_remove ||
+				    g_hw.reset_bus_fault_3f) {
+					hw_push_isr(0x3f);
+				} else {
+					hw_push_isr(0x0f);
+				}
 			} else {
 				g_hw.bsr = 0x01; /* stuck BUSY, no ack */
 			}
@@ -392,6 +402,10 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 				g_hw.last_assign_cir = g_hw.cir;
 				if (is_rem) {
 					g_hw.assign_remove_count++;
+					if (g_hw.reset_late_0f_before_remove) {
+						g_hw.reset_late_0f_before_remove = false;
+						hw_push_isr(0x0f);
+					}
 					if (g_hw.fail_remove_ldn)
 						hw_push_isr(0xc0 | 0x0f);
 					else if (g_hw.auto_imm_ack)
@@ -1977,6 +1991,71 @@ main(void)
 	assert(g_hw.hw_reset_count == 1 && g_hw.bcr == 0 && sc.sc_offline);
 	printf("[PASS] T37 (H2a/M2): Post-HW-reset pacing/timeout restore, 0xFF ISR guard & undrained shutdown reset\n");
 
-	printf("ALL 38 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T38 (F7/F8/F10): Transient 0x3F->0x0F POST drain, Spock CMD_FAIL abort race & F10 pacing->ASSIGN probe ---- */
+	/* F7a: Queued FIFO 0x3F -> 0x0F during BCR hardware reset stays online */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	g_hw.auto_imm_ack = true;
+	g_hw.reset_transient_3f_0f = true;
+	mutex_enter(&sc.sc_lock);
+	corv_hba_reset_locked(&sc, CORV_LDN_HBA);
+	mutex_exit(&sc.sc_lock);
+	assert(!sc.sc_offline && !sc.sc_post_fault_pending && sc.sc_reset_gen == 1);
+
+	/* F7b: Delayed 0x0F arriving right ahead of REMOVE_ALL's 0xAF after 0x3F POST */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	g_hw.auto_imm_ack = true;
+	g_hw.reset_late_0f_before_remove = true;
+	mutex_enter(&sc.sc_lock);
+	corv_hba_reset_locked(&sc, CORV_LDN_HBA);
+	mutex_exit(&sc.sc_lock);
+	assert(!sc.sc_offline && !sc.sc_post_fault_pending && sc.sc_reset_gen == 1);
+
+	/* F8: Spock CMD_FAIL with populated TSB racing IM_ABORT preserves SCSI_CHECK + awaits delayed 0xA0 */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = false;
+	g_hw.auto_imm_ack = true;
+	xs.error = 0;
+	xs.status = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
+	pool.tsb[0].tsb_dev_status = SCSI_CHECK;
+	pool.tsb[0].tsb_cmd_status = 0x0c;
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.error == XS_BUSY && xs.status == SCSI_CHECK && sc.sc_reset_gen == 0);
+	assert(sc.sc_ldn[0].ldn_abort_ack_pending);
+	hw_push_isr(CORV_ISR_IMM_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(!sc.sc_ldn[0].ldn_abort_ack_pending && sc.sc_reset_gen == 0);
+
+	/* F10: Populate 15 LDNs -> DMA_PACING timeout -> delayed 0xAF -> rejected ASSIGN (0xEF) */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	sc.sc_separate_bus = true;
+	g_hw.auto_imm_ack = true;
+	mutex_enter(&sc.sc_lock);
+	for (int t = 0; t < CORV_LDN_MAX; t++) {
+		int target = (t < 7) ? t : (t + 1);
+		assert(corv_alloc_ldn(&sc, 0, target, 0) == t);
+	}
+	g_hw.auto_dma_pacing_ack = false; /* Force DMA_PACING timeout */
+	assert(corv_set_pacing_locked(&sc, 50) == ETIMEDOUT);
+	assert(sc.sc_reset_gen == 1 && !sc.sc_hba_busy && !sc.sc_ldn[0].ldn_mapped);
+	/* Inject stale delayed 0xAF followed by 0xEF rejection on next ASSIGN */
+	hw_push_isr(CORV_ISR_IMM_OK | CORV_LDN_HBA);
+	assert(corv_intr_locked(&sc, NULL) == 1);
+	g_hw.fail_assign_set_ef = true;
+	assert(corv_alloc_ldn(&sc, 0, 4, 0) == -1);
+	assert(!sc.sc_ldn[0].ldn_mapped && (g_hw.bsr & CORV_BSR_INTR_REQ) == 0);
+	mutex_exit(&sc.sc_lock);
+	printf("[PASS] T38 (F7/F8/F10): Transient 0x3F->0x0F POST drain, Spock CMD_FAIL abort & F10 pacing->ASSIGN verified\n");
+
+	printf("ALL 39 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }
