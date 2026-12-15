@@ -868,7 +868,141 @@ main(void)
 	assert(tsb.cmd_error == 0x01 && tsb.end_status != 0 && tsb.reserved2 != 0);
 	printf("[PASS] E18 (Tier 2): GET_POS_INFO VPD1 & SCB 0x07 HBA TSB readback (0x09/0x13/0x01) verified\n");
 
+	/* ---- E19 (Tier 3): CMD_DMA_PACING (0x040D) + GET_POS_INFO +0x0A + CMD_GET_LDN_MAP (0x2A) ---- */
+	/* Verify default pacing_factor == 0x64 (100%) in struct and GET_POS_INFO +0x0A */
+	assert(c->pacing_factor == 0x64);
+	memset(g_ram + 0x5000, 0xaa, 256);
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_GET_POS_INFO;
+	scb.enable = ENABLE_RD;
+	scb.buf_addr = 0x5000;
+	scb.buf_len = 256;
+	scb.tsb_addr = 0x2000;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(g_ram[0x5000 + 0x0a] == 0x64);
+
+	/* Out-of-range DMA_PACING (< 0x19 and > 0x64) rejected with 0xEF & hba_tsb cmd_error=0x01 */
+	corv_io_writel(0, CMD_DMA_PACING | (0x18u << 16), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->pacing_factor == 0x64 && c->hba_tsb.cmd_error == 0x01);
+
+	corv_io_writel(0, CMD_DMA_PACING | (0x65u << 16), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->pacing_factor == 0x64 && c->hba_tsb.cmd_error == 0x01);
+
+	/* Valid DMA_PACING (50 = 0x32, 25 = 0x19, 100 = 0x64) -> 0xAF & reflected at GET_POS_INFO +0x0A */
+	corv_io_writel(0, CMD_DMA_PACING | (0x32u << 16), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->pacing_factor == 0x32 && c->hba_tsb.cmd_error == 0x00);
+
+	memset(g_ram + 0x5000, 0xaa, 256);
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(g_ram[0x5000 + 0x0a] == 0x32);
+
+	corv_io_writel(0, CMD_DMA_PACING | (0x19u << 16), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->pacing_factor == 0x19);
+
+	corv_io_writel(0, CMD_DMA_PACING | (0x64u << 16), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->pacing_factor == 0x64);
+
+	/* CMD_GET_LDN_MAP (0x1c2a): bad buf_len (!= 32) & PT=1 rejected with 0xEF, no TSB written */
+	memset(g_ram + 0x2000, 0x5a, sizeof(corv_tsb_t));
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_GET_LDN_MAP;
+	scb.enable = ENABLE_RD;
+	scb.buf_addr = 0x5200;
+	scb.buf_len = 30; /* != 32 */
+	scb.tsb_addr = 0x2000;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	for (size_t k = 0; k < sizeof(corv_tsb_t); k++)
+		assert(g_ram[0x2000 + k] == 0x5a);
+
+	scb.buf_len = 34; /* != 32 */
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	scb.enable = ENABLE_RD | ENABLE_PT;
+	scb.buf_len = 32;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	/* Clear all LDNs, assign Bus 0 & Bus 1 Wide/LUN mappings, and verify exact 32-byte LE layout */
+	corv_io_writel(0, CMD_ASSIGN | (1u << 23), c); /* REMOVE ALL */
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	/* LDN 0 -> Bus 0, target 4, LUN 0 */
+	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (4u << 20) | (0u << 24), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	/* LDN 2 -> Bus 0, target 11 (8+3), LUN 3 */
+	corv_io_writel(0, CMD_ASSIGN | (2u << 16) | (3u << 20) | (3u << 24) | (1u << 27), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	/* LDN 14 -> Bus 1, target 12 (8+4), LUN 5 */
+	corv_io_writel(0, CMD_ASSIGN | (14u << 16) | (4u << 20) | (5u << 24) | (1u << 27) | (1u << 28), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	memset(g_ram + 0x5200, 0xaa, 32);
+	scb.enable = ENABLE_RD;
+	scb.buf_len = 32;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	uint16_t map_out[16];
+	for (int k = 0; k < 16; k++)
+		map_out[k] = (uint16_t)(g_ram[0x5200 + k * 2] |
+		    ((uint16_t)g_ram[0x5200 + k * 2 + 1] << 8));
+	assert(map_out[0] == (0x8000u | 4u));
+	assert(map_out[1] == 0x0000u);
+	assert(map_out[2] == (0x8000u | (3u << 4) | 11u));
+	for (int k = 3; k < 14; k++)
+		assert(map_out[k] == 0x0000u);
+	assert(map_out[14] == (0x8000u | 0x0100u | (5u << 4) | 12u));
+	assert(map_out[15] == (uint16_t)(0x8000u | 0x00f0u | (c->adapter_id[0] & 0x0f)));
+	printf("[PASS] E19 (Tier 3): CMD_DMA_PACING validation/GET_POS_INFO +0x0A & CMD_GET_LDN_MAP (0x2A) verified\n");
+
 	corv_close(c);
-	printf("ALL 18 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
+	printf("ALL 19 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
 	return 0;
 }

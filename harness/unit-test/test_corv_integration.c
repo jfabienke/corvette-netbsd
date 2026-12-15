@@ -40,6 +40,11 @@ extern int emu_dev_reset_count(void);
 extern int emu_soft_reset_count(void);
 extern int emu_feature_ctrl_count(void);
 extern int emu_get_complete_count(void);
+extern int emu_dma_pacing_count(void);
+extern int emu_get_ldn_map_count(void);
+extern uint8_t emu_get_pacing_factor(void);
+extern uint16_t emu_get_global_timeout(void);
+extern void emu_perturb_ldn(int ldn, int mapped, int bus, int target, int lun);
 extern void emu_set_separate_bus(int en);
 extern void emu_set_bus1_adapter_id(int id);
 extern uint8_t emu_disk11_last_lun(void);
@@ -1144,12 +1149,91 @@ main(void)
 	assert(emu_irq_asserted() == 0);
 	printf("[PASS] I17 (Tier 2): Live VPD1 attach banner, sc_stats (evict/abort/dev/soft-reset) & SCB 0x07 readback\n");
 
+	/* Cleanup instance from I17 */
+	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
+	for (i = 0; i < CORV_LDN_MAX; i++)
+		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
+
+	/* ---- I18 (Tier 3): Live pacing=50, fw_timeout=120, and LDN map parity audit across Bus 0 + Bus 1 ---- */
+	emu_init();
+	g_pool_ram_cursor = 0x1000;
+	memset(&sc, 0, sizeof(sc));
+	memset(&ma, 0, sizeof(ma));
+	g_dev_priv = &sc;
+	ma.ma_id = MCA_PRODUCT_IBM_SCSI2_FW;
+	ma.ma_slot = 2;
+	ma.ma_dmat = &g_default_dmat;
+	for (i = 2; i <= 5; i++)
+		ma.ma_pos[i] = emu_mca_read((uint16_t)i);
+	corv_mca_attach(NULL, (device_t)1, &ma);
+	assert(!sc.sc_offline && sc.sc_separate_bus && sc.sc_pacing == 100 &&
+	    sc.sc_fw_timeout == CORV_FEAT_DEFAULT_TIMEOUT);
+
+	emu_reset_cmd_counters();
+	mutex_enter(&sc.sc_lock);
+	/* 1. Live pacing=50 (and out-of-range rejection) */
+	assert(corv_set_pacing_locked(&sc, 20) == EINVAL);
+	assert(corv_set_pacing_locked(&sc, 105) == EINVAL);
+	assert(emu_dma_pacing_count() == 0 && emu_get_pacing_factor() == 100);
+	assert(corv_set_pacing_locked(&sc, 50) == 0);
+	assert(sc.sc_pacing == 50 && emu_get_pacing_factor() == 50 &&
+	    emu_dma_pacing_count() == 1 && !sc.sc_hba_busy);
+
+	/* Re-query GET_POS_INFO live to confirm emulator reflects pacing=50 at +0x0A */
+	sc.sc_hba_busy = true;
+	assert(corv_get_pos_info(&sc) == 0);
+	sc.sc_hba_busy = false;
+	assert(sc.sc_pacing == 50 && sc.sc_pool->pos_buf.info.pacing_factor == 50);
+
+	/* 2. Live fw_timeout=120 (and out-of-range rejection) */
+	assert(corv_set_fw_timeout_locked(&sc, -1) == EINVAL);
+	assert(corv_set_fw_timeout_locked(&sc, 8192) == EINVAL);
+	assert(emu_feature_ctrl_count() == 0);
+	assert(corv_set_fw_timeout_locked(&sc, 120) == 0);
+	assert(sc.sc_fw_timeout == 120 && emu_get_global_timeout() == 120 &&
+	    emu_feature_ctrl_count() == 1 && !sc.sc_hba_busy);
+
+	/* 3. Live LDN map parity audit across Bus 0 + Bus 1 Wide/LUN mappings */
+	int ldn_b0_t4 = corv_alloc_ldn(&sc, 0, 4, 0);
+	assert(ldn_b0_t4 >= 0);
+	sc.sc_ldn[ldn_b0_t4].ldn_reserved = false;
+
+	int ldn_b0_t11 = corv_alloc_ldn(&sc, 0, 11, 3);
+	assert(ldn_b0_t11 >= 0);
+	sc.sc_ldn[ldn_b0_t11].ldn_reserved = false;
+
+	int ldn_b1_t4 = corv_alloc_ldn(&sc, 1, 4, 2);
+	assert(ldn_b1_t4 >= 0);
+	sc.sc_ldn[ldn_b1_t4].ldn_reserved = false;
+
+	int ldn_b1_t12 = corv_alloc_ldn(&sc, 1, 12, 5);
+	assert(ldn_b1_t12 >= 0);
+	sc.sc_ldn[ldn_b1_t12].ldn_reserved = false;
+
+	int audit_mismatches = -1;
+	assert(corv_audit_ldn_map_locked(&sc, &audit_mismatches) == 0);
+	assert(audit_mismatches == 0 && emu_get_ldn_map_count() == 1 &&
+	    !sc.sc_hba_busy);
+	assert(le16toh(sc.sc_pool->ldn_map[CORV_LDN_HBA]) ==
+	    (uint16_t)(CORV_LDNMAP_ASSIGNED | 0x00f0u |
+	    (sc.sc_adapter_id[0] & 0x0f)));
+
+	/* Perturb one mapped HW entry (target drift) and one unmapped HW entry */
+	emu_perturb_ldn(ldn_b1_t12, 1, 1, 9, 5);
+	emu_perturb_ldn(14, 1, 0, 3, 0);
+	assert(corv_audit_ldn_map_locked(&sc, &audit_mismatches) == 0);
+	assert(audit_mismatches == 2 && emu_get_ldn_map_count() == 2 &&
+	    !sc.sc_hba_busy);
+	mutex_exit(&sc.sc_lock);
+	assert(emu_irq_asserted() == 0);
+	printf("[PASS] I18 (Tier 3): Live pacing=50, fw_timeout=120 & SCB 0x2A LDN audit (0 parity + drift detection)\n");
+
 	/* Cleanup allocated stub DMA maps */
 	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
 	for (i = 0; i < CORV_LDN_MAX; i++)
 		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
 	emu_close();
 
-	printf("ALL 17 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	printf("ALL 18 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
 	return 0;
 }

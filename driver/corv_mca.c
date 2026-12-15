@@ -85,6 +85,7 @@ struct corv_dma_pool {
 		struct corv_pos_info	 info;
 		uint8_t			 raw[CORV_POS_INFO_LEN_FW];
 	} pos_buf;
+	uint16_t		 ldn_map[CORV_LDN_MAX + 1];
 };
 
 struct corv_stats {
@@ -203,6 +204,9 @@ static int	corv_read_hba_tsb_locked(struct corv_softc *,
 static int	corv_feature_control_locked(struct corv_softc *, int,
 		    uint16_t, uint8_t);
 static int	corv_set_nosync_locked(struct corv_softc *, bool);
+static int	corv_set_pacing_locked(struct corv_softc *, int);
+static int	corv_set_fw_timeout_locked(struct corv_softc *, int);
+static int	corv_audit_ldn_map_locked(struct corv_softc *, int *);
 static int	corv_assign_ldn(struct corv_softc *, int, int, int, int, int);
 static int	corv_alloc_ldn(struct corv_softc *, int, int, int);
 
@@ -1128,6 +1132,172 @@ corv_set_nosync_locked(struct corv_softc *sc, bool nosync)
 	return err;
 }
 
+/*
+ * Update MCA bus-master DMA pacing percentage (25..100%) via Immediate
+ * Command CORV_IMM_DMA_PACING (0x040D) on LDN 0xF.
+ * Caller must hold sc_lock.
+ */
+static int
+corv_set_pacing_locked(struct corv_softc *sc, int pct)
+{
+	uint32_t imm, gen;
+	int err;
+
+	if (pct < 25 || pct > 100)
+		return EINVAL;
+	if (sc->sc_offline || sc->sc_resetting)
+		return EIO;
+	if (sc->sc_hba_busy)
+		return EBUSY;
+
+	gen = sc->sc_reset_gen;
+	sc->sc_hba_busy = true;
+	imm = CORV_IMM_DMA_PACING | (((uint32_t)(pct & 0xff)) << 16);
+	err = corv_issue_cmd(sc, imm, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
+	if (err == 0) {
+		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_IMM_OK);
+		if (err == EIO && sc->sc_debug && !sc->sc_offline &&
+		    !sc->sc_resetting) {
+			struct corv_tsb hba_tsb;
+			if (corv_read_hba_tsb_locked(sc, &hba_tsb) == 0) {
+				aprint_verbose_dev(sc->sc_dev,
+				    "DMA_PACING(pct=%d) rejected: "
+				    "end=0x%04x dev_err=0x%02x "
+				    "cmd_err=0x%02x trace=0x%04x\n",
+				    pct,
+				    le16toh(hba_tsb.tsb_end_status),
+				    hba_tsb.tsb_dev_error,
+				    hba_tsb.tsb_cmd_error,
+				    le16toh(hba_tsb.tsb_reserved2));
+			}
+		}
+	}
+	if (sc->sc_reset_gen == gen && !sc->sc_offline)
+		sc->sc_hba_busy = false;
+	if (err == 0)
+		sc->sc_pacing = (uint8_t)pct;
+	return err;
+}
+
+/*
+ * Update adapter firmware command watchdog timeout (0..8191s) via Immediate
+ * Command CORV_IMM_FEATURE_CTRL (0x040C) on LDN 0xF.
+ * Caller must hold sc_lock.
+ */
+static int
+corv_set_fw_timeout_locked(struct corv_softc *sc, int timeout_s)
+{
+	uint32_t gen;
+	int err;
+
+	if (timeout_s < 0 || timeout_s > CORV_FEAT_TIMEOUT_MASK)
+		return EINVAL;
+	if (sc->sc_offline || sc->sc_resetting)
+		return EIO;
+	if (sc->sc_hba_busy)
+		return EBUSY;
+
+	gen = sc->sc_reset_gen;
+	sc->sc_hba_busy = true;
+	err = corv_feature_control_locked(sc, CORV_LDN_HBA,
+	    (uint16_t)timeout_s, sc->sc_ext_rate);
+	if (sc->sc_reset_gen == gen && !sc->sc_offline)
+		sc->sc_hba_busy = false;
+	if (err == 0)
+		sc->sc_fw_timeout = (uint16_t)timeout_s;
+	return err;
+}
+
+/*
+ * Query live firmware LDN assignment table via Standard SCB 0x2A
+ * (GET LDN ASSIGNMENT MAP, 0x1C2A, exact 32 bytes) on LDN 0xF and audit
+ * parity against driver sc_ldn[0..14] state.
+ * Caller must hold sc_lock.
+ */
+static int
+corv_audit_ldn_map_locked(struct corv_softc *sc, int *mismatches_out)
+{
+	struct corv_scb *scb = &sc->sc_pool->scb[CORV_LDN_HBA];
+	uint32_t gen;
+	int err, i, mismatches = 0;
+
+	if (!sc->sc_is_corvette)
+		return EOPNOTSUPP;
+	if (sc->sc_offline || sc->sc_resetting)
+		return EIO;
+	if (sc->sc_hba_busy)
+		return EBUSY;
+
+	gen = sc->sc_reset_gen;
+	sc->sc_hba_busy = true;
+
+	memset(scb, 0, sizeof(*scb));
+	memset(sc->sc_pool->ldn_map, 0, sizeof(sc->sc_pool->ldn_map));
+
+	scb->scb_cmd = htole16(CORV_CMD_GET_LDN_MAP);
+	scb->scb_enable = htole16(CORV_ENA_READ_CTRL);
+	scb->scb_buf_addr = htole32((uint32_t)(sc->sc_pool_paddr +
+	    offsetof(struct corv_dma_pool, ldn_map)));
+	scb->scb_buf_len = htole32((uint32_t)sizeof(sc->sc_pool->ldn_map));
+	scb->scb_tsb_addr = htole32((uint32_t)(sc->sc_pool_paddr +
+	    offsetof(struct corv_dma_pool, tsb[CORV_LDN_HBA])));
+
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0, sizeof(*sc->sc_pool),
+	    BUS_DMASYNC_PREWRITE | BUS_DMASYNC_PREREAD);
+
+	err = corv_issue_cmd(sc,
+	    (uint32_t)(sc->sc_pool_paddr +
+	    offsetof(struct corv_dma_pool, scb[CORV_LDN_HBA])),
+	    CORV_ATTN_SCB | CORV_LDN_HBA);
+	if (err == 0)
+		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_SCB_OK);
+	if (err == 0)
+		bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0,
+		    sizeof(*sc->sc_pool),
+		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+
+	if (sc->sc_reset_gen == gen && !sc->sc_offline)
+		sc->sc_hba_busy = false;
+	if (err != 0)
+		return err;
+
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		uint16_t ent = le16toh(sc->sc_pool->ldn_map[i]);
+		if (!sc->sc_ldn[i].ldn_mapped) {
+			if (ent != 0) {
+				mismatches++;
+				aprint_error_dev(sc->sc_dev,
+				    "LDN audit mismatch ldn %d: driver "
+				    "unmapped, hw=0x%04x\n", i, ent);
+			}
+		} else {
+			int hw_bus = (ent & CORV_LDNMAP_BUS1) ? 1 : 0;
+			int hw_pun = ent & CORV_LDNMAP_PUN_MASK;
+			int hw_lun = (ent & CORV_LDNMAP_LUN_MASK) >>
+			    CORV_LDNMAP_LUN_SHIFT;
+			if ((ent & CORV_LDNMAP_ASSIGNED) == 0 ||
+			    (ent & CORV_LDNMAP_TARGET) != 0 ||
+			    hw_bus != sc->sc_ldn[i].ldn_bus ||
+			    hw_pun != sc->sc_ldn[i].ldn_target ||
+			    hw_lun != sc->sc_ldn[i].ldn_lun) {
+				mismatches++;
+				aprint_error_dev(sc->sc_dev,
+				    "LDN audit mismatch ldn %d: driver "
+				    "(bus=%d target=%d lun=%d), hw=0x%04x "
+				    "(bus=%d target=%d lun=%d)\n",
+				    i, sc->sc_ldn[i].ldn_bus,
+				    sc->sc_ldn[i].ldn_target,
+				    sc->sc_ldn[i].ldn_lun, ent,
+				    hw_bus, hw_pun, hw_lun);
+			}
+		}
+	}
+
+	if (mismatches_out != NULL)
+		*mismatches_out = mismatches;
+	return 0;
+}
+
 #ifdef _KERNEL
 static int
 corv_sysctl_nosync(SYSCTLFN_ARGS)
@@ -1153,6 +1323,76 @@ corv_sysctl_nosync(SYSCTLFN_ARGS)
 	(void)corv_set_nosync_locked(sc, val);
 	mutex_exit(&sc->sc_lock);
 	return 0;
+}
+
+static int
+corv_sysctl_pacing(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node;
+	struct corv_softc *sc;
+	int val, error;
+
+	node = *rnode;
+	sc = node.sysctl_data;
+
+	mutex_enter(&sc->sc_lock);
+	val = sc->sc_pacing;
+	mutex_exit(&sc->sc_lock);
+
+	node.sysctl_data = &val;
+	error = sysctl_lookup(SYSCTLFN_CALL(&node));
+	if (error || newp == NULL)
+		return error;
+
+	mutex_enter(&sc->sc_lock);
+	error = corv_set_pacing_locked(sc, val);
+	mutex_exit(&sc->sc_lock);
+	return error;
+}
+
+static int
+corv_sysctl_fw_timeout(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node;
+	struct corv_softc *sc;
+	int val, error;
+
+	node = *rnode;
+	sc = node.sysctl_data;
+
+	mutex_enter(&sc->sc_lock);
+	val = sc->sc_fw_timeout;
+	mutex_exit(&sc->sc_lock);
+
+	node.sysctl_data = &val;
+	error = sysctl_lookup(SYSCTLFN_CALL(&node));
+	if (error || newp == NULL)
+		return error;
+
+	mutex_enter(&sc->sc_lock);
+	error = corv_set_fw_timeout_locked(sc, val);
+	mutex_exit(&sc->sc_lock);
+	return error;
+}
+
+static int
+corv_sysctl_ldn_audit(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node;
+	struct corv_softc *sc;
+	int mismatches = 0, error;
+
+	node = *rnode;
+	sc = node.sysctl_data;
+
+	mutex_enter(&sc->sc_lock);
+	error = corv_audit_ldn_map_locked(sc, &mismatches);
+	mutex_exit(&sc->sc_lock);
+	if (error != 0)
+		return error;
+
+	node.sysctl_data = &mismatches;
+	return sysctl_lookup(SYSCTLFN_CALL(&node));
 }
 
 static void
@@ -1182,6 +1422,21 @@ corv_sysctl_setup(struct corv_softc *sc)
 	    SYSCTL_DESCR("Disable SCSI disconnect (CORV_CMD_NO_DISCONNECT)"),
 	    NULL, 0, &sc->sc_nodiscon, 0, CTL_HW, root_num, CTL_CREATE,
 	    CTL_EOL);
+	(void)sysctl_createv(&sc->sc_clog, 0, NULL, NULL,
+	    CTLFLAG_READWRITE, CTLTYPE_INT, "pacing",
+	    SYSCTL_DESCR("MCA bus-master DMA pacing percentage (25-100)"),
+	    corv_sysctl_pacing, 0, (void *)sc, 0, CTL_HW, root_num, CTL_CREATE,
+	    CTL_EOL);
+	(void)sysctl_createv(&sc->sc_clog, 0, NULL, NULL,
+	    CTLFLAG_READWRITE, CTLTYPE_INT, "fw_timeout",
+	    SYSCTL_DESCR("Adapter firmware command watchdog timeout in seconds (0-8191)"),
+	    corv_sysctl_fw_timeout, 0, (void *)sc, 0, CTL_HW, root_num,
+	    CTL_CREATE, CTL_EOL);
+	(void)sysctl_createv(&sc->sc_clog, 0, NULL, NULL,
+	    CTLFLAG_READONLY, CTLTYPE_INT, "ldn_audit",
+	    SYSCTL_DESCR("Live hardware LDN map parity audit mismatch count (0 = parity)"),
+	    corv_sysctl_ldn_audit, 0, (void *)sc, 0, CTL_HW, root_num,
+	    CTL_CREATE, CTL_EOL);
 }
 #endif
 

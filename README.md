@@ -10,8 +10,8 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 - **True 32-bit zero-copy bus-master DMA**: Adds `mca32_bus_dma_tag` (zero bounce copies up to 4 GB on 32-bit MCA slots confirmed only after validating adapter ID, `pos_2`, `connector_size` sentinel `0x0077` vs `0x1077`, and Rev `0x77` header bounds in `GET_POS_INFO`, with conservative 24-bit fallback whenever slot capability is uncertain or on 16-bit slots / Spock) and `17` scatter-gather (`IM_POINTER_TO_LIST`) segments per LDN (matching Rev `0x77`'s exact `0x88`-byte hardware limit while still mapping unaligned 64 KB `MAXPHYS` transfers with zero copies).
 - **Full read/write with erratum mitigation**: Full scatter-gather DMA read/write support with automatic serialization of 1-, 2-, and 3-byte writes to prevent the Corvette concurrent short-write hardware erratum (verified live via raw `SCIOCCOMMAND` `corv_shortwrite` paired with `scsi_corvette.c`'s erratum trap and serialization log).
 - **Dynamic 15-LDN LRU mapping & true Dual-Bus Separate/Combined Mode**: Maps up to **2 independent 16-target Wide channels × 8 LUNs** (`scsibus0` internal + `scsibus1` external with independent Bus 0/1 host SCSI IDs and `ASSIGN` Bit 28 `0x10000000` bus routing in Separate Mode when `pos_4b & 0x08`, or 1 channel × 8 targets in Combined Mode) across the adapter's 15 target LDNs (`0x0–0xE`), issuing a single `REMOVE_ALL` (`Bit 23 = 1`) on Corvette attach/reset and direct idle-LDN overwrite (`CORV_ASSIGN_SET`) during LRU eviction so active I/O never hits `0xCF`.
-- **Safe timeout, abort, shutdown & offline recovery**: Per-CCB `callout_t` timers with `ldn_draining` race protection, strict `IM_ABORT_IMM_CMD` (`0x040F`) event validation (matching Rev `0x77`'s single-interrupt drop-on-race behavior on Corvette and preserving bounded `ldn_abort_ack_pending` for Spock), per-command `ccb_seq` tokens protecting polled loops against LDN reuse, `HW_RESET` (`0x0F` / `0x3F` bus-fault warning) + MCA `POS2` slot-isolation escalation (halting via explicit `panic()` if DMA isolation cannot be confirmed during `XS_CTL_POLL`), and a `pmf_device_register1()` shutdown hook (`corv_shutdown()`) that drains active I/O and disables BCR DMA/interrupts across reboot/halt.
-- **Runtime `sysctl` & `cf_flags` hardware-bringup controls**: Supports kernel config / `userconf` `flags` (`0x01` = force async `CORV_CMD_NO_SYNC`, `0x02` = `CORV_CMD_NO_DISCONNECT`, `0x04` = verbose POS/TSB logging), `ADAPTER_REQ_SET_XFER_MODE` per-target sync tracking, and live read-write `hw.corvN.debug`, `hw.corvN.nosync`, and `hw.corvN.nodisconnect` sysctls.
+- **Safe 4-tier timeout, soft-reset, shutdown & offline recovery**: Per-CCB `callout_t` timers with `ldn_draining` race protection, surgical **4-tier escalation** (`IM_ABORT 0x040F` → single-target `IM_RESET 0x0400` Device Reset → `0x0400` Soft Adapter Reset on LDN `0xF` → `BCR` Hardware Reset `0x0F`/`0x3F` → MCA `POS2` slot isolation, halting via explicit `panic()` if DMA isolation cannot be confirmed during `XS_CTL_POLL`), Rev `0x77` single-IRQ abort race handling (with Spock delayed-ack timer preserved), accurate TSB error classification (`cmd_error 0x21` → `XS_TIMEOUT`, `dev_error 0x01` → `XS_RESET`, unconditional physical bus-fault/trace/flash-errlog reporting), and a `pmf_device_register1()` shutdown hook (`corv_shutdown()`).
+- **Hardware telemetry, `evcnt(9)`, `sysctl` & live LDN-map audit**: Attaches 9 `evcnt(9)` hardware health counters visible via `vmstat -e` (`dma_retries`, `dma_errors`, `scsi_parity`, `fw_timeouts`, `aborts`, `dev_resets`, `soft_resets`, `hw_resets`, `ldn_evictions`), decodes microcode revision (`rev 0x077`), Extended POS config, DMA pacing, and Flash VPD1 on attach, performs `SCB 0x07` HBA TSB readback on rejected immediate commands under `sc_debug`, supports `cf_flags` (`0x01`/`0x02`/`0x04`) & `ADAPTER_REQ_SET_XFER_MODE`, and exposes live `hw.corvN.{debug,nosync,nodisconnect,pacing,fw_timeout,ldn_audit}` sysctls (with `nosync` issuing `FEATURE CONTROL 0x040C` to clear cached SDTR state, `pacing` tuning `0x040D` 25–100%, `fw_timeout` tuning `0x040C` 0–8191s, and `ldn_audit` verifying hardware/software parity via `SCB 0x2A`).
 - **Big-endian wire-format portability (`rs6000` groundwork)**: Strictly little-endian wire structures (`htole16`/`htole32`/`le16toh`/`le32toh`) across `corv_scb`, `corv_sge`, `corv_tsb`, and `corv_pos_info`, alongside a draft `GENERIC_CORVETTE_RS6000` config. Note: NetBSD's `rs6000` port still lists machine-independent MCA `bus_dma(9)` support as outstanding, so RS/6000 hardware bring-up is a separate porting milestone beyond `i386` Stage 3.
 
 ## Workspace Layout
@@ -28,72 +28,38 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 
 ### 1. Self-Contained Host Regression Suites (`./harness/unit-test/run-tests.sh`)
 
-Compiles and executes the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified **67/67 PASS** clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
+Compiles and executes the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified **84/84 PASS** clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
 
 ```text
 $ ./harness/unit-test/run-tests.sh
 ==> [1/4] Wire-protocol & erratum suite (test_corv_protocol.c) [CC=cc]
 ALL 13 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
 ==> [2/4] Production NetBSD driver regression suite (driver/corv_mca.c) [CC=cc]
-[PASS] T1 (C1): Failed HW reset takes adapter offline, retains DMA, bcr=0
-[PASS] T2 (C1b): Post-reset REMOVE_LDN failure takes adapter offline (bcr=0)
-[PASS] T3 (C2a): CMD_ERR during abort escalates to reset without premature unload
-[PASS] T4 (C2b/Spock): Late ABORT ack blocks LDN reuse until IMM_OK drains
-[PASS] T5 (C2c): Stray IMM_OK on busy SCB LDN ignored; request stays active
-[PASS] T6 (H3): Mid-ASSIGN hardware reset discards stale allocation via reset_gen
-[PASS] T7: Oversized 16B CDB rejected; SCSI_CHECK->XS_BUSY; dev_err=0x10->XS_SELTIMEOUT
-[PASS] T8: Production callout drain blocks reuse & short-xfer resid=256 preserved
-[PASS] T9 (F2): 18-device LRU eviction (Corvette: 18 SET / 0 REMOVE; Spock: 18 SET / 3 REMOVE)
-[PASS] T10a (R1): Polled failed reset isolated via MCA POS2 -> offline, DMA unloaded, done
-[PASS] T10b (R1): Unisolated polled reset failure retains DMA and halts via explicit panic
-[PASS] T11 (R2/Spock): Missing delayed ABORT ack escalates via bounded timer and recovers LDN
-[PASS] T12 (R2/Spock): HW_FAIL during ldn_abort_ack_pending escalates to HBA reset
-[PASS] T13: LDN reused during polled scsipi_done() leaves new request untouched
-[PASS] T14 (R6): ASSIGN timeout resets/offlines HBA; stale IMM_OK cannot validate next mapping
-[PASS] T15 (R9): Offline adapter returns 0 on shared IRQ with 0xFF bus without touching registers
-[PASS] T16 (Spock): Draining timeout callout with early IMM_OK leaves no spurious reset or timer
-[PASS] T17 (Spock): Draining timeout callout with missing ACK arms bounded timer and escalates
-[PASS] T18 (R14/F1): Truncated/invalid vs Rev 0x77 (luns=32,puns=30,0x0077) & Spock 18B verified
-[PASS] T19: CORV_CMD_NO_SYNC/NO_DISCONNECT flags & SET_XFER_MODE verified
-[PASS] T20: pmf corv_shutdown() drains I/O, disables BCR DMA/IRQ, and offlines HBA
-[PASS] T21 (F1/F4): Separate Mode (2 ch, 16 tgt, Bus 1 bit 28, id=15/6) & Combined Mode (1 ch, 8 tgt)
-[PASS] T22 (F2): Corvette LRU eviction overwrites idle LDN directly under active load (0 REMOVE_ALL)
-[PASS] T23 (F5): Corvette IM_ABORT racing SCB_OK releases LDN in 1 IRQ without spurious reset
-[PASS] T24 (F6): HW Reset 0x3F accepted (non-reset 0x3F rejected); odd CDB rejected cleanly
-ALL 25 PRODUCTION DRIVER REGRESSION TESTS PASSED.
+[PASS] T1..T24 (reset/DMA/abort/callout/LRU/POS2/R1-R14/F1-F6/cf_flags/PMF)
+[PASS] T25 (Tier 1): TSB cmd_err=0x21->XS_TIMEOUT, dev_err=0x01->XS_RESET & physical fault/trace/errlog
+[PASS] T26 (Tier 1): ABORT timeout -> Device Reset (0x0400 on ldn) recovers single LDN, preserves peer
+[PASS] T27 (Tier 1): ABORT + Device Reset timeout -> Soft Adapter Reset (0xAF) without BCR HW reset
+[PASS] T28 (Tier 1): corv_set_nosync_locked() issues FEATURE CONTROL (0x040C) with ext_rate 3 & 0
+[PASS] T29 (Tier 2): All 9 sc_stats hardware health counters verified
+[PASS] T30 (Tier 2): GET_POS_INFO rev/pacing/pos4b/VPD1 decoding & attach banner verified
+[PASS] T31 (Tier 2): SCB 0x07 HBA TSB readback on 0xEF ASSIGN & FEATURE_CTRL under sc_debug
+[PASS] T32 (Tier 3): corv_set_pacing_locked & corv_set_fw_timeout_locked range guards + commands
+[PASS] T33 (Tier 3): corv_audit_ldn_map_locked (SCB 0x2A) 0-mismatch parity & 6-way drift detection
+ALL 34 PRODUCTION DRIVER REGRESSION TESTS PASSED.
 ==> [3/4] Production 86Box emulator regression suite (scsi_corvette.c) [CC=cc]
-[PASS] E1 (H1a): READ CAPACITY (8B) -> READ(10) (512B) transfers full 512B (resid=0)
-[PASS] E2 (H2): 64 KB S/G BUSY reports payload residual=65536 (not 136)
-[PASS] E3 (H1b): Short DATA OUT (256B < 512B) rejected without phase1 commit
-[PASS] E4 (F5): Pending 0x10 + IM_ABORT emits 1 IRQ only (0xA0 silently dropped)
-[PASS] E5 (R3): Short DATA OUT without SUPPRESS_SHORT rejected without phase1 commit
-[PASS] E6: Busy LDN rejects second SCB with SEQ_ERR (0xF0) and preserves pending cmd
-[PASS] E7 (R7): POS2 disable & BCR DMA=0 halt pending DMA with zero guest RAM writes
-[PASS] E8 (R8a): SET_LDN against active write rejected; original target 4 preserved
-[PASS] E9 (F2): REMOVE_ALL rejected (0xCF) while busy, wipes 0..14 when idle; direct overwrite OK
-[PASS] E10 (R15): Three-LDN FIFO interrupt delivery serves LDN 2 on EOI #2 (zero starvation)
-[PASS] E11 (F5): Queued LDN 1 completion (0x11) preserved & late ABORT silently dropped
-[PASS] E12 (F1): GET_POS_INFO returns exact Rev 0x77 constants (conn=0x0077, luns=32, puns=30)
-[PASS] E13 (F3): 18-seg S/G rejected (ISR 0xE0, no TSB); 17-seg S/G succeeds
-[PASS] E14 (F4): Dual-bus ASSIGN bit 28 isolates Bus 0 (0x77) vs Bus 1 (0xBB) target 4
-[PASS] E15 (F6): 0x241F rejects CDB>12, odd CDB len, and Group 2 cdb_len=0 (ISR 0xE0, no TSB)
-ALL 15 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
+[PASS] E1..E15 (H1-H2/R3-R16/F1-F6/dual-bus/FIFO/17-SG/CDB)
+[PASS] E16 (Tier 1): CMD_RESET (0x0400) single-LDN & Soft Adapter Reset (0xAF) verified
+[PASS] E17 (Tier 1): CMD_FEATURE_CTRL (0x040C) sync clear, Separate 0xEF reject & Combined clamp
+[PASS] E18 (Tier 2): GET_POS_INFO VPD1 & SCB 0x07 HBA TSB readback (0x09/0x13/0x01) verified
+[PASS] E19 (Tier 3): CMD_DMA_PACING validation/GET_POS_INFO +0x0A & CMD_GET_LDN_MAP (0x2A) verified
+ALL 19 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
 ==> [4/4] Combined production driver <-> emulator integration suite [CC=cc]
-[PASS] I1: Full corv_mca_attach() on live scsi_corvette.c (id=7/7, 2 buses, 16 targets, irq=14, mca32)
-[PASS] I2: Polled READ CAPACITY(10) via dynamic ASSIGN (256 sectors x 512B)
-[PASS] I3: Interrupt-driven 4 KB WRITE(10) + READ(10) round-trip verified
-[PASS] I4: Wide target 11 (pun[3]=1) + LUN 3 WRITE/READ round-trip verified
-[PASS] I5 (R17): 65,536-byte >16MB page-distinct 17-seg S/G DMA + disk verify passed
-[PASS] I6: Live emulator CHECK CONDITION -> driver XS_BUSY + SCSI_CHECK (resid=512)
-[PASS] I7: Concurrent 2-byte write serialized by driver; zero erratum traps
-[PASS] I8: Live timeout -> ABORT -> IMM_OK recovery leaves adapter healthy
-[PASS] I9 (R12): Round-robin LDN completion serves target 11 in 1 tick(s) under LDN 0 load
-[PASS] I10 (F5): Queued write + late ABORT drains in 2 IRQs (0xA1 dropped) & LDN 1 immediately reusable
-[PASS] I11 (F4): Dual-bus Bus 0 (0x11) vs Bus 1 (0x22) target 4 zero-aliasing verified
-[PASS] I12 (F2): Live Corvette LRU eviction under active load succeeds (direct overwrite)
-[PASS] I13 (F6): Odd CDB length (7B) rejected with XS_DRIVER_STUFFUP
-[PASS] I14 (F1/F4): Independent Bus 1 host ID (6) & Combined Mode (1 ch, 8 tgt) verified
-ALL 14 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
+[PASS] I1..I14 (attach/64KB-17SG/Wide/erratum/RR/dual-bus/LRU/abort-race/odd-CDB/Combined)
+[PASS] I15 (Tier 1): Live 4-tier escalation (Device Reset preserves peer; Soft Adapter Reset avoids HW reset)
+[PASS] I16 (Tier 1): Live corv_set_nosync_locked() clears emulator sync_negotiated via 0x040C
+[PASS] I17 (Tier 2): Live VPD1 attach banner, sc_stats (evict/abort/dev/soft-reset) & SCB 0x07 readback
+[PASS] I18 (Tier 3): Live pacing=50, fw_timeout=120 & SCB 0x2A LDN audit (0 parity + drift detection)
+ALL 18 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
 ==> ALL 4 HOST TEST SUITES PASSED.
 ```
 
@@ -120,7 +86,7 @@ c03bcde6 t corv_timeout
 ### 3. Self-Booting Live ISO & Bootable PS/2 Floppies (`build-test-iso.sh` / `build-test-floppy.sh`)
 
 - **ISO (`harness/stage3-release/build-test-iso.sh`)**: Defaults to `CORV_KERNEL=PS2_CORVETTE` (override with `CORV_KERNEL=GENERIC_CORVETTE`), packages the patched `/boot` (`getextmemx.c` `INT 15h AH=0xC7` fix), includes a Model 95 `userconf disable fdc` boot menu entry, and byte-verifies both `/netbsd` and `/boot` inside the ISO.
-- **Single-Disk PS/2 Floppies (`harness/stage3-release/build-test-floppy.sh`)**: Packages `bootxx_ustarfs`, patched `/boot`, `boot.cfg` (VGA, Model 95 `disable fdc`, async `-vc`, Serial com0), and gzip-9 `PS2_CORVETTE` into a single bootable `ustarfs` image — `FLOPPY_KB=1440` (default, stripped: `1,339,392 / 1,474,560` bytes, `135 KB` free, live-boot verified in `qemu-system-i386`) or `FLOPPY_KB=2880` (full DDB symbols: `1,533,952 / 2,949,120` bytes, `1.4 MB` free), with byte-for-byte archive verification.
+- **Single-Disk PS/2 Floppies (`harness/stage3-release/build-test-floppy.sh`)**: Packages `bootxx_ustarfs`, patched `/boot`, `boot.cfg` (VGA, Model 95 `disable fdc`, async `-vc`, Serial com0), and gzip-9 `PS2_CORVETTE` into a single bootable `ustarfs` image — `FLOPPY_KB=1440` (default, stripped: `1,339,392 / 1,474,560` bytes, `135 KB` free, live-boot verified in `qemu-system-i386`) or `FLOPPY_KB=2880` (full DDB symbols: `1,544,192 / 2,949,120` bytes, `1.4 MB` free), with byte-for-byte archive verification.
 
 ```text
 $ qemu-system-i386 -m 128 -nographic -cdrom build/netbsd-corvette-i386.iso -boot d
@@ -154,7 +120,7 @@ $ qemu-system-i386 -m 128 -nographic -cdrom build/netbsd-corvette-i386.iso -boot
 | **S1 — Spock Smoke** | Upstream 86Box `spock` (`0x8EFF`) attaches as `corv0`, selects 24-bit DMA, mounts `sd0a`, toggles `hw.corv0.nosync`, R/W verified | **PASS** |
 | **S2.1 — Build** | Patched 86Box (with FIFO IRQ queue & Rev `0x77` dual-bus `corvette`) builds cleanly and is selectable | **PASS** |
 | **S2.2 — MCA Configuration** | POS2 enabled, I/O `0x3540`, adapter ID `0x8EFC`, host IDs `7/7`, IRQ 14 | **PASS** |
-| **S2.3 — Kernel Attachment** | `corv0`, validated Rev `0x77` 32-bit zero-copy DMA (`mca32_bus_dma_tag`, `17 S/G`), dual-bus `scsibus0` + `scsibus1`, `sd0`/`sd1`/`sd2` detected with native `INT 15h AH=0xC7` | **PASS** |
+| **S2.3 — Kernel Attachment** | `corv0`, decoded Rev `0x077` / VPD1 / config banner, 32-bit zero-copy DMA (`mca32_bus_dma_tag`, `17 S/G`), dual-bus `scsibus0` + `scsibus1`, `sd0`/`sd1`/`sd2` detected with native `INT 15h AH=0xC7` | **PASS** |
 | **S2.4 — Read Verification** | Exact disk geometry/capacity (`disklabel`), repeatable 4 MB raw `dd \| sha256` and `/netbsd` hashes match identically | **PASS** |
 | **S2.5 — Filesystem Creation** | Disposable target 4 (`sd1`) & Wide target 11 (`sd2`) labeled (`disklabel -R`), formatted (`newfs -O 2`), mounted cleanly | **PASS** |
 | **S2.6 — Sustained I/O & Erratum** | Mixed 64 KB S/G (`3.93 MB/s`), 512 B (`510 KB/s`), 4 MB copy (`3.35 MB/s`), and **15 genuine 1-, 2-, and 3-byte `SCIOCCOMMAND` DATA OUT writes** (`corv_shortwrite`) concurrently with 64 KB `dd` confirmed serialized (`active=0`) in `86box.log` with zero erratum traps | **PASS** |
@@ -165,10 +131,12 @@ $ qemu-system-i386 -m 128 -nographic -cdrom build/netbsd-corvette-i386.iso -boot
 Live NetBSD 11.99.11 hardened Stage 2 acceptance capture (`run_stage2_acceptance.py`):
 
 ```text
-[   1.0000000] NetBSD 11.99.11 (PS2_CORVETTE) #4: Tue Dec 15 10:08:27 UTC 2026
+[   1.0000000] NetBSD 11.99.11 (PS2_CORVETTE) #7: Tue Dec 15 11:08:46 UTC 2026
 [   1.0000000] total memory = 32380 KB
 [   1.0000000] avail memory = 28564 KB
 [   1.0000030] corv0 at mca0 slot 3 iobase 0x3540 irq 14 scsi-id 7: IBM SCSI-2 Fast/Wide (Corvette)
+[   1.0000030] corv0: rev 0x077, separate bus, int:wide ext:wide ext-5MB/s, pacing 100%
+[   1.0000030] corv0: VPD: VPD1 IBM SCSI-2 F/W CORVETTE REV77
 [   1.0000030] corv0: GET_POS_INFO: id=0x8efc irq=14 pos4b=0x08 puns=30 luns=32 ldns=16 cap=0x0001 conn=0x0077 (32-bit) bus=2 id=7/7
 [   1.0000030] corv0: 32-bit zero-copy DMA (17 S/G segments)
 [   1.0000030] scsibus0 at corv0 channel 0: 16 targets, 8 luns per target
@@ -176,7 +144,7 @@ Live NetBSD 11.99.11 hardened Stage 2 acceptance capture (`run_stage2_acceptance
 [   3.0101331] sd0 at scsibus0 target 0 lun 0: <86Box, 86B_HD01, 3.50> disk fixed
 [   3.0610566] sd1 at scsibus0 target 4 lun 0: <86Box, 86B_HD02, 3.50> disk fixed
 [   3.1312479] sd2 at scsibus0 target 11 lun 0: <86Box, 86B_HD03, 3.50> disk fixed
-[   4.3620360] root on sd0a dumps on sd0b
+[   3.4001390] root on sd0a dumps on sd0b
 
 # /usr/local/bin/corv_shortwrite /dev/rsd1d 5  (concurrent with dd if=/dev/rsd2d)
 CORV_SHORTWRITE_OK dev=/dev/rsd1d lengths=1,2,3

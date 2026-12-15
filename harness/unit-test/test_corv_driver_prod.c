@@ -220,6 +220,14 @@ static struct {
 	int normal_msg_count;
 	char last_verbose_msg[256];
 	int verbose_msg_count;
+	int dma_pacing_cmd_count;
+	uint32_t last_dma_pacing_cir;
+	bool auto_dma_pacing_ack;
+	bool fail_dma_pacing_ef;
+	bool auto_get_ldn_map_ok;
+	int get_ldn_map_count;
+	uint16_t *ldn_map_target;
+	const uint16_t *ldn_map_resp;
 } g_hw;
 
 static bool g_panic_armed;
@@ -413,6 +421,13 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 					hw_push_isr((uint8_t)(0xe0 | ldn));
 				else if (g_hw.auto_feat_ctrl_ack)
 					hw_push_isr((uint8_t)(0xa0 | ldn));
+			} else if (cmd == 0x040d) { /* DMA PACING */
+				g_hw.dma_pacing_cmd_count++;
+				g_hw.last_dma_pacing_cir = g_hw.cir;
+				if (g_hw.fail_dma_pacing_ef)
+					hw_push_isr((uint8_t)(0xe0 | ldn));
+				else if (g_hw.auto_dma_pacing_ack)
+					hw_push_isr((uint8_t)(0xa0 | ldn));
 			}
 		} else if (req == 0x30 && (val & 0x0f) == 0x0f) {
 			uint16_t hba_cmd = 0;
@@ -428,6 +443,13 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 					memcpy(g_hw.hba_tsb_target,
 					    g_hw.hba_tsb_resp,
 					    g_hw.hba_tsb_resp_len);
+				hw_push_isr(0x10 | 0x0f);
+			} else if (hba_cmd == 0x1c2a && g_hw.auto_get_ldn_map_ok) {
+				g_hw.get_ldn_map_count++;
+				if (g_hw.ldn_map_target != NULL &&
+				    g_hw.ldn_map_resp != NULL)
+					memcpy(g_hw.ldn_map_target,
+					    g_hw.ldn_map_resp, 32);
 				hw_push_isr(0x10 | 0x0f);
 			} else if (g_hw.auto_pos_scb_ok) {
 				if (g_hw.pos_target_buf != NULL &&
@@ -1640,6 +1662,177 @@ main(void)
 	sc.sc_hba_busy = false;
 	printf("[PASS] T31 (Tier 2): SCB 0x07 HBA TSB readback on 0xEF ASSIGN & FEATURE_CTRL under sc_debug\n");
 
-	printf("ALL 32 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T32 (Tier 3): corv_set_pacing_locked & corv_set_fw_timeout_locked ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	sc.sc_pacing = 100;
+	sc.sc_fw_timeout = CORV_FEAT_DEFAULT_TIMEOUT;
+	sc.sc_ext_rate = 3;
+	g_hw.auto_dma_pacing_ack = true;
+	g_hw.auto_feat_ctrl_ack = true;
+	g_hw.auto_get_complete_ok = true;
+	g_hw.hba_scb_raw = (const uint8_t *)&pool.scb[CORV_LDN_HBA];
+	g_hw.hba_tsb_target = (uint8_t *)&pool.tsb[CORV_LDN_HBA];
+	g_hw.hba_tsb_resp = (const uint8_t *)&sim_hba_tsb;
+	g_hw.hba_tsb_resp_len = sizeof(sim_hba_tsb);
+
+	/* Pacing range & state guards */
+	mutex_enter(&sc.sc_lock);
+	assert(corv_set_pacing_locked(&sc, 24) == EINVAL);
+	assert(corv_set_pacing_locked(&sc, 101) == EINVAL);
+	assert(corv_set_pacing_locked(&sc, -1) == EINVAL);
+	assert(g_hw.dma_pacing_cmd_count == 0 && sc.sc_pacing == 100);
+
+	sc.sc_offline = true;
+	assert(corv_set_pacing_locked(&sc, 50) == EIO);
+	sc.sc_offline = false;
+	sc.sc_resetting = true;
+	assert(corv_set_pacing_locked(&sc, 50) == EIO);
+	sc.sc_resetting = false;
+	sc.sc_hba_busy = true;
+	assert(corv_set_pacing_locked(&sc, 50) == EBUSY);
+	sc.sc_hba_busy = false;
+
+	/* Valid pacing updates (50, 25, 100) */
+	assert(corv_set_pacing_locked(&sc, 50) == 0);
+	assert(sc.sc_pacing == 50 && !sc.sc_hba_busy);
+	assert(g_hw.dma_pacing_cmd_count == 1 &&
+	    g_hw.last_dma_pacing_cir == (CORV_IMM_DMA_PACING | (50u << 16)));
+	assert(corv_set_pacing_locked(&sc, 25) == 0 && sc.sc_pacing == 25);
+	assert(corv_set_pacing_locked(&sc, 100) == 0 && sc.sc_pacing == 100);
+
+	/* Pacing rejection (0xEF) preserves old sc_pacing & triggers SCB 0x07 under sc_debug */
+	sim_hba_tsb.tsb_cmd_error = 0x01;
+	sim_hba_tsb.tsb_reserved2 = htole16(0x8107);
+	g_hw.fail_dma_pacing_ef = true;
+	sc.sc_debug = true;
+	g_hw.last_verbose_msg[0] = '\0';
+	assert(corv_set_pacing_locked(&sc, 60) == EIO);
+	assert(sc.sc_pacing == 100 && !sc.sc_hba_busy);
+	assert(g_hw.get_complete_count == 1);
+	assert(strstr(g_hw.last_verbose_msg, "DMA_PACING") != NULL);
+	assert(strstr(g_hw.last_verbose_msg, "cmd_err=0x01") != NULL);
+	g_hw.fail_dma_pacing_ef = false;
+
+	/* fw_timeout range & state guards */
+	assert(corv_set_fw_timeout_locked(&sc, -1) == EINVAL);
+	assert(corv_set_fw_timeout_locked(&sc, CORV_FEAT_TIMEOUT_MASK + 1) == EINVAL);
+	assert(g_hw.feat_ctrl_cmd_count == 0 &&
+	    sc.sc_fw_timeout == CORV_FEAT_DEFAULT_TIMEOUT);
+
+	sc.sc_offline = true;
+	assert(corv_set_fw_timeout_locked(&sc, 120) == EIO);
+	sc.sc_offline = false;
+	sc.sc_resetting = true;
+	assert(corv_set_fw_timeout_locked(&sc, 120) == EIO);
+	sc.sc_resetting = false;
+	sc.sc_hba_busy = true;
+	assert(corv_set_fw_timeout_locked(&sc, 120) == EBUSY);
+	sc.sc_hba_busy = false;
+
+	/* Valid fw_timeout updates (120, 0, 8191) */
+	assert(corv_set_fw_timeout_locked(&sc, 120) == 0);
+	assert(sc.sc_fw_timeout == 120 && !sc.sc_hba_busy);
+	assert(g_hw.feat_ctrl_cmd_count == 1 &&
+	    g_hw.last_feat_ctrl_cir ==
+	    (CORV_IMM_FEATURE_CTRL | (120u << 16) | (3u << 29)));
+	assert(corv_set_fw_timeout_locked(&sc, 0) == 0 && sc.sc_fw_timeout == 0);
+	assert(corv_set_fw_timeout_locked(&sc, CORV_FEAT_TIMEOUT_MASK) == 0 &&
+	    sc.sc_fw_timeout == CORV_FEAT_TIMEOUT_MASK);
+
+	/* fw_timeout rejection (0xEF) preserves old sc_fw_timeout */
+	g_hw.fail_feat_ctrl_ef = true;
+	assert(corv_set_fw_timeout_locked(&sc, 60) == EIO);
+	assert(sc.sc_fw_timeout == CORV_FEAT_TIMEOUT_MASK && !sc.sc_hba_busy);
+	mutex_exit(&sc.sc_lock);
+	printf("[PASS] T32 (Tier 3): corv_set_pacing_locked & corv_set_fw_timeout_locked range guards + commands\n");
+
+	/* ---- T33 (Tier 3): corv_audit_ldn_map_locked (SCB 0x2A) parity & drift detection ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.hba_scb_raw = (const uint8_t *)&pool.scb[CORV_LDN_HBA];
+	g_hw.ldn_map_target = pool.ldn_map;
+	g_hw.auto_get_ldn_map_ok = true;
+
+	uint16_t hw_map[CORV_LDN_MAX + 1];
+	memset(hw_map, 0, sizeof(hw_map));
+	hw_map[CORV_LDN_HBA] = htole16(CORV_LDNMAP_ASSIGNED | 0x00f0u | 7u);
+	g_hw.ldn_map_resp = hw_map;
+
+	int mismatches = -1;
+	mutex_enter(&sc.sc_lock);
+	/* Spock (non-Corvette) returns EOPNOTSUPP */
+	sc.sc_is_corvette = false;
+	assert(corv_audit_ldn_map_locked(&sc, &mismatches) == EOPNOTSUPP);
+	sc.sc_is_corvette = true;
+
+	/* State guards */
+	sc.sc_offline = true;
+	assert(corv_audit_ldn_map_locked(&sc, &mismatches) == EIO);
+	sc.sc_offline = false;
+	sc.sc_resetting = true;
+	assert(corv_audit_ldn_map_locked(&sc, &mismatches) == EIO);
+	sc.sc_resetting = false;
+	sc.sc_hba_busy = true;
+	assert(corv_audit_ldn_map_locked(&sc, &mismatches) == EBUSY);
+	sc.sc_hba_busy = false;
+
+	/* Populate driver LDNs across Bus 0 & Bus 1 (Wide & non-zero LUN) + matching hw_map */
+	sc.sc_ldn[0].ldn_mapped = true;
+	sc.sc_ldn[0].ldn_bus = 0;
+	sc.sc_ldn[0].ldn_target = 4;
+	sc.sc_ldn[0].ldn_lun = 0;
+	hw_map[0] = htole16(CORV_LDNMAP_ASSIGNED | (0u << 4) | 4u);
+
+	sc.sc_ldn[1].ldn_mapped = true;
+	sc.sc_ldn[1].ldn_bus = 0;
+	sc.sc_ldn[1].ldn_target = 11;
+	sc.sc_ldn[1].ldn_lun = 3;
+	hw_map[1] = htole16(CORV_LDNMAP_ASSIGNED | (3u << 4) | 11u);
+
+	sc.sc_ldn[2].ldn_mapped = true;
+	sc.sc_ldn[2].ldn_bus = 1;
+	sc.sc_ldn[2].ldn_target = 12;
+	sc.sc_ldn[2].ldn_lun = 5;
+	hw_map[2] = htole16(CORV_LDNMAP_ASSIGNED | CORV_LDNMAP_BUS1 | (5u << 4) | 12u);
+
+	assert(corv_audit_ldn_map_locked(&sc, &mismatches) == 0);
+	assert(mismatches == 0 && !sc.sc_hba_busy && g_hw.get_ldn_map_count == 1);
+	assert(g_hw.err_msg_count == 0);
+	assert(le16toh(pool.scb[CORV_LDN_HBA].scb_cmd) == CORV_CMD_GET_LDN_MAP);
+	assert(le16toh(pool.scb[CORV_LDN_HBA].scb_enable) == CORV_ENA_READ_CTRL);
+	assert(le32toh(pool.scb[CORV_LDN_HBA].scb_buf_len) == 32u);
+
+	/* Inject 6 distinct drift conditions:
+	 *  - LDN 0: wrong PUN (5 instead of 4)
+	 *  - LDN 1: TARGET mode bit (0x4000) set
+	 *  - LDN 2: wrong BUS (0 instead of 1)
+	 *  - LDN 3: driver mapped, HW ASSIGNED bit cleared
+	 *  - LDN 4: driver mapped, wrong LUN
+	 *  - LDN 5: driver unmapped, HW non-zero
+	 */
+	sc.sc_ldn[3].ldn_mapped = true;
+	sc.sc_ldn[3].ldn_bus = 0;
+	sc.sc_ldn[3].ldn_target = 2;
+	sc.sc_ldn[3].ldn_lun = 1;
+	sc.sc_ldn[4].ldn_mapped = true;
+	sc.sc_ldn[4].ldn_bus = 1;
+	sc.sc_ldn[4].ldn_target = 6;
+	sc.sc_ldn[4].ldn_lun = 2;
+
+	hw_map[0] = htole16(CORV_LDNMAP_ASSIGNED | 5u);
+	hw_map[1] = htole16(CORV_LDNMAP_ASSIGNED | CORV_LDNMAP_TARGET | (3u << 4) | 11u);
+	hw_map[2] = htole16(CORV_LDNMAP_ASSIGNED | (5u << 4) | 12u);
+	hw_map[3] = htole16((1u << 4) | 2u); /* missing ASSIGNED */
+	hw_map[4] = htole16(CORV_LDNMAP_ASSIGNED | CORV_LDNMAP_BUS1 | (4u << 4) | 6u); /* wrong LUN */
+	hw_map[5] = htole16(CORV_LDNMAP_ASSIGNED | 1u); /* unmapped in driver */
+
+	assert(corv_audit_ldn_map_locked(&sc, &mismatches) == 0);
+	assert(mismatches == 6 && g_hw.err_msg_count == 6 && !sc.sc_hba_busy);
+	mutex_exit(&sc.sc_lock);
+	printf("[PASS] T33 (Tier 3): corv_audit_ldn_map_locked (SCB 0x2A) 0-mismatch parity & 6-way drift detection\n");
+
+	printf("ALL 34 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

@@ -98,9 +98,9 @@ Enable verbose
 and Termination Status Block (TSB) diagnostic logging at attach time.
 .El
 .Sh SYSCTL VARIABLES
-Each attached instance creates read-write
+Each attached instance creates
 .Xr sysctl 8
-controls under
+variables under
 .Va hw.corvN :
 .Bl -tag -width "hw.corvN.nodisconnect" -compact
 .It Va hw.corvN.debug
@@ -111,7 +111,7 @@ when compiled with
 When enabled, explicit adapter rejections
 .Pq Li 0xCF No or Li 0xEF
 of Immediate Commands
-.Pq Dv ASSIGN , Dv FEATURE CONTROL
+.Pq Dv ASSIGN , Dv FEATURE CONTROL , Dv DMA PACING
 also issue Standard SCB
 .Li 0x07
 .Pq Dv GET COMPLETE STATUS , Li 0x1C07
@@ -130,6 +130,36 @@ to clear cached firmware synchronous-negotiation state so already-negotiated
 targets renegotiate cleanly on subsequent commands.
 .It Va hw.corvN.nodisconnect
 Toggle disabled SCSI disconnect/reconnect at runtime.
+.It Va hw.corvN.pacing
+Read-write integer controlling the MCA bus-master DMA pacing percentage
+.Pq Li 25\(en100 .
+Writing a value issues Immediate Command
+.Dv DMA PACING
+.Pq Li 0x040D
+on LDN
+.Li 0xF .
+.It Va hw.corvN.fw_timeout
+Read-write integer controlling the adapter firmware command watchdog timeout
+in seconds
+.Pq Li 0\(en8191 , default Li 45 .
+Writing a value issues
+.Dv FEATURE CONTROL
+.Pq Li 0x040C
+on LDN
+.Li 0xF .
+.It Va hw.corvN.ldn_audit
+Read-only integer that performs a live hardware parity audit on Corvette
+adapters by issuing Standard SCB
+.Li 0x2A
+.Pq Dv GET LDN ASSIGNMENT MAP , Li 0x1C2A , No 32 bytes
+on LDN
+.Li 0xF
+and comparing hardware LDN entries
+.Li 0\(en14
+against the driver's software LDN table.
+Any discrepancies are logged to the console, and the variable returns the
+mismatch count
+.Pq Li 0 No indicates 100% parity .
 .El
 .Sh EVENT COUNTERS
 Each attached instance registers nine miscellaneous

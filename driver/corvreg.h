@@ -121,6 +121,18 @@
 #define CORV_CMD_REASSIGN_BLK	0x1c18
 #define CORV_CMD_SET_MAX_LBA	0x1c1a	/* Undocumented ref-part fencing */
 #define CORV_CMD_OTHER_SCSI	0x241f	/* Send raw SCSI CDB (Long SCB) */
+#define CORV_CMD_GET_LDN_MAP	0x1c2a	/* Get LDN Assignment Map (32 B) */
+
+/*
+ * GET LDN ASSIGNMENT MAP (0x1C2A) 16-entry LE uint16_t bitfields
+ */
+#define CORV_LDNMAP_ASSIGNED	0x8000	/* Entry is assigned */
+#define CORV_LDNMAP_TARGET	0x4000	/* Target mode (0 = Initiator) */
+#define CORV_LDNMAP_LUN4	0x1000	/* Extended LUN bit 4 */
+#define CORV_LDNMAP_BUS1	0x0100	/* 1 = Bus 1 (External), 0 = Bus 0 */
+#define CORV_LDNMAP_LUN_MASK	0x00f0	/* SCSI LUN bits 3:0 */
+#define CORV_LDNMAP_LUN_SHIFT	4
+#define CORV_LDNMAP_PUN_MASK	0x000f	/* SCSI PUN (Target ID) bits 3:0 */
 
 /*
  * SCB Enable Word Flags (little-endian)
