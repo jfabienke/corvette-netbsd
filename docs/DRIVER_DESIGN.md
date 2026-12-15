@@ -18,15 +18,16 @@
 - On `scsipi_request`:
   1. Look up `(bus, target, lun)` in `sc_ldn[]`.
   2. If mapped and idle, reuse LDN.
-  3. If unmapped, allocate a free LDN or evict the least-recently-used **idle** LDN (de-assigning if required, then issuing `IM_ASSIGN_IMM_CMD` `0x040E`).
+  3. If unmapped, allocate a free LDN or evict the least-recently-used **idle** LDN:
+     - On **Corvette (`0x8EFC`)**: `ASSIGN` Bit 23 (`0x00800000`) is a global **REMOVE ALL (`0..14`)** command that fails with `0xCF` if any LDN is active. Therefore, `REMOVE_ALL` is issued once on attach and post-reset while all LDNs are idle, and LRU eviction directly overwrites the chosen idle LDN via `CORV_ASSIGN_SET` (`Bit 23 = 0`) with no prior remove.
+     - On **Spock (`0x8EFF`/`0x8EFE`)**: issue single-LDN `CORV_ASSIGN_REMOVE` before `CORV_ASSIGN_SET`.
   4. If all 15 LDNs are actively busy, return `XS_RESOURCE_SHORTAGE` (or defer in `scsipi` queue) until an interrupt frees an LDN.
 
-### 2.2 Dual-Channel vs. Combined Attachment
-- During `attach()`, read extended POS (`pos[5]` bit 3) and/or issue `IM_GET_POS_INFO` (`0x1C0A`) to determine:
-  - `num_bus` (1 in Combined mode or Spock; 2 in Separate mode on Corvette)
-  - `num_puns` (8 for Narrow / Spock; 16 for Wide Corvette)
-  - `adapter_id` (HBA SCSI ID, default 7)
-- Attach one `scsipi_channel` per active bus (`chan_channel = 0`, and `chan_channel = 1` when Separate mode is active).
+### 2.2 Dual-Channel Separate Mode vs. Combined Mode
+- During `attach()`, issue `IM_GET_POS_INFO` (`0x1C0A`, 256 bytes on Corvette, 18 bytes on Spock) and inspect the Rev 0x77 extended configuration byte `+0x12` (`pos_4b`):
+  - **Separate Dual-Bus / 16-ID Mode** (`pos_4b != 0xFF && (pos_4b & 0x08)`): exposes **2 independent `scsipi_channel`s** (`chan_channel = 0` Internal, `chan_channel = 1` External via `ASSIGN` Bit 28 `0x10000000`), `16` targets/bus (`ASSIGN` Bit 27 = `pun[3]`), Bus 0 host ID from `pos_3a` (4-bit), and Bus 1 host ID from `pos_4a` bits `6:3`.
+  - **Combined / Legacy Mode** (`pos_4b & 0x08 == 0`) or **Spock**: exposes **1 `scsipi_channel`** (`chan_channel = 0`) with `8` targets (`0..7`) and 3-bit host ID from `pos_3a`.
+  - Note: on Rev 0x77, `GET_POS_INFO` reports `num_luns = 32` (`0x20`), `num_puns = 30` (`0x1E`), `num_ldns = 16` (`0x10`), and `num_bus = 0x0001` (Move Mode capability word, **not** bus count).
 
 ### 2.3 Level-Triggered Shared Interrupts (`IST_LEVEL`)
 - Register ISR via `mca_intr_establish(mc, irq, IPL_BIO, corv_intr, sc)`.
@@ -38,8 +39,8 @@
 
 ### 2.4 True 32-Bit Zero-Copy DMA & Endianness
 - NetBSD/i386's default `mca_bus_dma_tag` bounces transfers above 16 MB for legacy 16-bit (24-bit address) MCA cards. We add a 32-bit `mca32_bus_dma_tag` (`_bounce_thresh = 0` on standard i386, `4 GB` under PAE) in `sys/arch/i386/mca/mca_machdep.c`.
-- During `corv_mca_attach()`, once `IM_GET_POS_INFO` confirms a **32-bit MCA slot** (`(connector_size & 0xF000) == 0`) on a Corvette (`0x8EFC`), all 15 per-LDN data `ccb_dmamap`s bind to `mca32_bus_dma_tag` for **zero-copy DMA** across the full 32-bit physical address space (falling back to 24-bit bounce-safe `ma->ma_dmat` on 16-bit slots or Spock).
-- Pre-allocate `CORV_MAX_SG = 32` scatter-gather entries per LDN (`>= 17` 4 KB pages for unaligned 64 KB `MAXPHYS` transfers) via `IM_POINTER_TO_LIST`, eliminating S/G coalescing copies.
+- During `corv_mca_attach()`, once `IM_GET_POS_INFO` confirms a **32-bit MCA slot** (`(connector_size & 0xF000) == 0`, e.g. Rev 0x77 `0x0077` vs 16-bit `0x1077`) on a Corvette (`0x8EFC`), all 15 per-LDN data `ccb_dmamap`s bind to `mca32_bus_dma_tag` for **zero-copy DMA** across the full 32-bit physical address space (falling back to 24-bit bounce-safe `ma->ma_dmat` on 16-bit slots or Spock).
+- Pre-allocate `CORV_MAX_SG = 17` scatter-gather entries per LDN (matching Corvette Rev 0x77's hard 17-entry / `<= 0x88`-byte Legacy Long SCB limit, while remaining 100% zero-copy for unaligned 64 KB `MAXPHYS` transfers = 16 pages + 1) via `IM_POINTER_TO_LIST`.
 - Control pool (SCB + TSB + S/G lists + 256-byte `pos_buf`) is allocated via `bus_dmamem_alloc` / `bus_dmamem_map(..., BUS_DMA_COHERENT)`.
 - Always `bus_dmamap_sync()` (`PREWRITE`/`PREREAD` before submission, `POSTWRITE`/`POSTREAD` on completion) and convert every multi-byte field in `corv_scb`, `corv_sge`, `corv_tsb`, and `corv_pos_info` with `htole*`/`le*toh`.
 

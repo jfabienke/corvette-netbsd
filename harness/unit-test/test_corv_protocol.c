@@ -43,6 +43,7 @@
 #define TEST_XS_DRIVER_STUFFUP	4
 
 struct mock_ldn {
+	int		bus;
 	int		target;
 	int		lun;
 	bool		mapped;
@@ -57,7 +58,7 @@ struct mock_corvette {
 	uint8_t		bsr;
 	uint8_t		isr;
 	uint32_t	cir;
-	int		adapter_id;
+	int		adapter_id[2];
 	int		separate_bus;
 	int		active_count;
 	int		erratum_traps;
@@ -81,7 +82,8 @@ hw_init(struct mock_corvette *hw, int separate_bus)
 	hw->pos[3] = 0xec;
 	hw->pos[4] = 0x3c;
 	hw->pos[7] = separate_bus ? 0x08 : 0x00;
-	hw->adapter_id = 7;
+	hw->adapter_id[0] = 7;
+	hw->adapter_id[1] = 7;
 	hw->separate_bus = separate_bus;
 	hw->bsr = CORV_BSR_CMD_EMPTY;
 	hw->dev_avail = 65536;
@@ -98,7 +100,10 @@ hw_write_bcr(struct mock_corvette *hw, uint8_t val)
 		hw->isr = 0;
 	} else if (prev & CORV_BCR_HW_RESET) {
 		memset(hw->ldn, 0, sizeof(hw->ldn));
-		for (int i = 0; i < 7; i++) {
+		for (int i = 0; i < 8; i++) {
+			if (i == hw->adapter_id[0])
+				continue;
+			hw->ldn[i].bus = 0;
 			hw->ldn[i].target = i;
 			hw->ldn[i].lun = 0;
 			hw->ldn[i].mapped = true;
@@ -136,8 +141,8 @@ hw_complete_async_ldn(struct mock_corvette *hw, int ldn)
 
 	if (scb.scb_enable & CORV_ENA_SG_LIST) {
 		uint32_t n_sge = scb.scb_buf_len / sizeof(struct corv_sge);
-		struct corv_sge sge[32];
-		assert(n_sge <= 32);
+		struct corv_sge sge[17];
+		assert(n_sge <= 17);
 		memcpy(sge, hw->ram + scb.scb_buf_addr,
 		    n_sge * sizeof(struct corv_sge));
 		uint32_t off = 0;
@@ -186,25 +191,41 @@ hw_write_attn(struct mock_corvette *hw, uint8_t val)
 	if (req == CORV_ATTN_IMM_CMD) {
 		uint16_t cmd = (uint16_t)(hw->cir & 0xffff);
 		if (cmd == CORV_IMM_ASSIGN) {
-			int a_ldn = (int)((hw->cir >> 16) & 0x0f);
-			int a_pun = (int)(((hw->cir >> 20) & 0x07) |
-			                  ((hw->cir >> 24) & 0x08));
 			int a_rem = (int)((hw->cir >> 23) & 0x01);
-			int a_lun = (int)((hw->cir >> 24) & 0x07);
-
-			if (a_ldn >= CORV_LDN_MAX) {
-				hw->isr = CORV_ISR_CMD_FAIL | CORV_LDN_HBA;
-			} else if (a_rem) {
-				hw->ldn[a_ldn].mapped = false;
-				hw->ldn[a_ldn].target = -1;
-				hw->isr = CORV_ISR_IMM_OK | CORV_LDN_HBA;
-			} else if (a_pun == hw->adapter_id) {
-				hw->isr = CORV_ISR_CMD_FAIL | CORV_LDN_HBA;
+			if (a_rem) {
+				/* Rev 0x77 Bit 23 = 1: REMOVE ALL LDNs 0..14 */
+				if (hw->active_count > 0) {
+					hw->isr = CORV_ISR_CMD_FAIL | CORV_LDN_HBA;
+				} else {
+					for (int i = 0; i < CORV_LDN_MAX; i++) {
+						hw->ldn[i].mapped = false;
+						hw->ldn[i].target = -1;
+						hw->ldn[i].bus = 0;
+						hw->ldn[i].lun = 0;
+					}
+					hw->isr = CORV_ISR_IMM_OK | CORV_LDN_HBA;
+				}
 			} else {
-				hw->ldn[a_ldn].target = a_pun;
-				hw->ldn[a_ldn].lun = a_lun;
-				hw->ldn[a_ldn].mapped = true;
-				hw->isr = CORV_ISR_IMM_OK | CORV_LDN_HBA;
+				int a_ldn = (int)((hw->cir >> 16) & 0x0f);
+				int a_bus = (int)((hw->cir >> 28) & 0x01);
+				int a_pun = (int)(((hw->cir >> 20) & 0x07) |
+				    (hw->separate_bus ? ((hw->cir >> 24) & 0x08) : 0));
+				int a_lun = (int)((hw->cir >> 24) & 0x07);
+				int own_id = hw->separate_bus ?
+				    hw->adapter_id[a_bus] : hw->adapter_id[0];
+
+				if (a_ldn >= CORV_LDN_MAX || hw->ldn[a_ldn].active ||
+				    (hw->cir & 0x60000000u) != 0) {
+					hw->isr = CORV_ISR_CMD_FAIL | CORV_LDN_HBA;
+				} else if (a_pun == own_id) {
+					hw->isr = CORV_ISR_CMD_ERR | CORV_LDN_HBA;
+				} else {
+					hw->ldn[a_ldn].bus = a_bus;
+					hw->ldn[a_ldn].target = a_pun;
+					hw->ldn[a_ldn].lun = a_lun;
+					hw->ldn[a_ldn].mapped = true;
+					hw->isr = CORV_ISR_IMM_OK | CORV_LDN_HBA;
+				}
 			}
 			hw->bsr |= CORV_BSR_INTR_REQ;
 		} else if (cmd == CORV_IMM_ABORT) {
@@ -228,12 +249,20 @@ hw_write_attn(struct mock_corvette *hw, uint8_t val)
 			struct corv_pos_info pi;
 			memset(&pi, 0, sizeof(pi));
 			pi.pos_id = CORV_MCA_ID_CORVETTE;
+			pi.pos_3a = hw->pos[3];
+			pi.pos_2 = hw->pos[2];
 			pi.int_level = 14;
-			pi.connector_size = 0x0000;
-			pi.num_luns = 8;
-			pi.num_puns = hw->separate_bus ? 16 : 8;
-			pi.num_ldns = CORV_LDN_MAX;
+			pi.pos_4a = (uint8_t)((hw->adapter_id[1] << 3) & 0x7e);
+			pi.connector_size = 0x0077;
+			pi.num_luns = 32;
+			pi.num_puns = 30;
+			pi.pacing_factor = 0x64;
+			pi.num_ldns = 16;
+			pi.eoi_off = 0x01;
+			pi.max_busy = 0x1e;
+			pi.cache_stat = 0xffff;
 			pi.pos_4b = hw->separate_bus ? CORV_POS4B_SEPARATE_BUS : 0;
+			pi.max_overlap = 0x00fa;
 			pi.num_bus = 1;
 			memcpy(hw->ram + scb.scb_buf_addr, &pi, sizeof(pi));
 			hw->isr = CORV_ISR_SCB_OK | CORV_LDN_HBA;
@@ -264,15 +293,17 @@ hw_write_attn(struct mock_corvette *hw, uint8_t val)
 }
 
 static uint32_t
-encode_assign(int ldn, int target, int lun, int op, bool is_corvette)
+encode_assign(int ldn, int bus, int target, int lun, int op, bool is_corvette)
 {
 	uint32_t imm = CORV_IMM_ASSIGN;
 	imm |= ((uint32_t)(ldn & 0x0f) << 16);
 	imm |= ((uint32_t)(target & 0x07) << 20);
 	imm |= ((uint32_t)(op & 0x01) << 23);
 	imm |= ((uint32_t)(lun & 0x07) << 24);
-	if (is_corvette)
+	if (is_corvette) {
 		imm |= ((uint32_t)(target & 0x08) << 24);
+		imm |= ((uint32_t)(bus & 0x01) << 28);
+	}
 	return imm;
 }
 
@@ -328,41 +359,44 @@ main(void)
 	hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
 	struct corv_pos_info pi;
 	memcpy(&pi, hw.ram + 0x1000, sizeof(pi));
-	assert(pi.pos_id == 0x8efc && pi.num_puns == 16 && pi.num_bus == 1);
-	printf("[PASS]  3. GET_POS_INFO (id=0x%04x, pos4b=0x%02x, puns=%u, bus=%u)\n",
-	    pi.pos_id, pi.pos_4b, pi.num_puns, pi.num_bus);
+	assert(pi.pos_id == 0x8efc && pi.connector_size == 0x0077 &&
+	    pi.num_luns == 32 && pi.num_puns == 30 && pi.num_ldns == 16 &&
+	    pi.num_bus == 1);
+	printf("[PASS]  3. GET_POS_INFO Rev 0x77 (id=0x%04x, conn=0x%04x, luns=%u, puns=%u)\n",
+	    pi.pos_id, pi.connector_size, pi.num_luns, pi.num_puns);
 
-	/* 4. Clear default LDNs & Wide ASSIGN (targets 0..15) */
-	for (int ldn = 0; ldn < CORV_LDN_MAX; ldn++) {
-		hw.cir = encode_assign(ldn, 0, 0, CORV_ASSIGN_REMOVE, true);
-		hw_write_attn(&hw, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
-		assert(hw.isr == (CORV_ISR_IMM_OK | CORV_LDN_HBA));
-		hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
+	/* 4. Single REMOVE_ALL clears default LDNs 0..14; Wide + Dual-Bus ASSIGN */
+	hw.cir = encode_assign(0, 0, 0, 0, CORV_ASSIGN_REMOVE, true);
+	hw_write_attn(&hw, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
+	assert(hw.isr == (CORV_ISR_IMM_OK | CORV_LDN_HBA));
+	hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
+	for (int ldn = 0; ldn < CORV_LDN_MAX; ldn++)
 		assert(!hw.ldn[ldn].mapped);
-	}
 	int slot = 0;
 	for (int t = 0; t < 16; t++) {
-		if (t == hw.adapter_id)
+		if (t == hw.adapter_id[0])
 			continue;
-		hw.cir = encode_assign(slot, t, 3, CORV_ASSIGN_SET, true);
+		int bus = (t >= 8) ? 1 : 0;
+		hw.cir = encode_assign(slot, bus, t, 3, CORV_ASSIGN_SET, true);
 		assert(((hw.cir >> 23) & 1) == 0);
+		assert(((hw.cir >> 28) & 1) == (uint32_t)bus);
 		hw_write_attn(&hw, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
 		assert(hw.isr == (CORV_ISR_IMM_OK | CORV_LDN_HBA));
 		hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
-		assert(hw.ldn[slot].mapped && hw.ldn[slot].target == t &&
-		    hw.ldn[slot].lun == 3);
+		assert(hw.ldn[slot].mapped && hw.ldn[slot].bus == bus &&
+		    hw.ldn[slot].target == t && hw.ldn[slot].lun == 3);
 		slot++;
 	}
-	printf("[PASS]  4. Wide ASSIGN (targets 0..15, bit 27 pun[3], bit 23 clean)\n");
+	printf("[PASS]  4. Single REMOVE_ALL + Wide/Dual-Bus ASSIGN (bits 27 & 28)\n");
 
-	/* 5. Self-ID rejected + oversized CDB (READ(16) = 16 bytes) rejected */
-	hw.cir = encode_assign(0, hw.adapter_id, 0, CORV_ASSIGN_SET, true);
+	/* 5. Self-ID rejected (0xEF) + oversized/odd CDB rejected */
+	hw.cir = encode_assign(0, 0, hw.adapter_id[0], 0, CORV_ASSIGN_SET, true);
 	hw_write_attn(&hw, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
-	assert(hw.isr == (CORV_ISR_CMD_FAIL | CORV_LDN_HBA));
+	assert(hw.isr == (CORV_ISR_CMD_ERR | CORV_LDN_HBA));
 	hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
 	size_t read16_len = 16;
 	assert(read16_len > sizeof(scb.scb_u2.cdb)); /* rejected in corv_mca.c */
-	printf("[PASS]  5. Self-ID (target 7) & oversized CDB (16B READ(16)) rejected\n");
+	printf("[PASS]  5. Self-ID (target 7 -> 0xEF) & oversized CDB (16B READ(16)) rejected\n");
 
 	/* 6. Full 65,536-byte (64 KB) unaligned 17-segment zero-copy S/G DMA */
 	struct corv_sge sge[17];
@@ -412,7 +446,7 @@ main(void)
 	printf("[PASS]  7. Short-transfer residual preserved (resid=%u bytes)\n",
 	    tsb.tsb_residual);
 
-	/* 8. Real 18-device LRU eviction across 15 LDNs */
+	/* 8. Real 18-device direct-overwrite LRU eviction across 15 LDNs (Rev 0x77) */
 	uint64_t lru[CORV_LDN_MAX];
 	for (int i = 0; i < CORV_LDN_MAX; i++)
 		lru[i] = (uint64_t)(i + 1);
@@ -424,20 +458,15 @@ main(void)
 			if (lru[i] < lru[victim])
 				victim = i;
 		assert(victim == extra + 1);
-		hw.cir = encode_assign(victim, 0, 0, CORV_ASSIGN_REMOVE, true);
-		hw_write_attn(&hw, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
-		assert(hw.isr == (CORV_ISR_IMM_OK | CORV_LDN_HBA));
-		hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
-		assert(!hw.ldn[victim].mapped);
-
-		hw.cir = encode_assign(victim, extra, 5, CORV_ASSIGN_SET, true);
+		/* Direct overwrite via SET (Bit 23 = 0); never REMOVE_ALL */
+		hw.cir = encode_assign(victim, 0, extra, 5, CORV_ASSIGN_SET, true);
 		hw_write_attn(&hw, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
 		assert(hw.isr == (CORV_ISR_IMM_OK | CORV_LDN_HBA));
 		hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
 		assert(hw.ldn[victim].mapped && hw.ldn[victim].lun == 5);
 		lru[victim] = 200 + (uint64_t)extra;
 	}
-	printf("[PASS]  8. 18-device dynamic LRU eviction across 15 LDNs (REMOVE->SET)\n");
+	printf("[PASS]  8. 18-device dynamic LRU eviction across 15 LDNs (direct overwrite)\n");
 
 	/* 9. Async concurrent SCBs: 1-, 2-, and 3-byte write erratum trap */
 	/* Submit an in-flight read on LDN 1 so active_count == 1 organically */
@@ -520,7 +549,7 @@ main(void)
 	printf("[PASS] 11. Stale callout drain lock prevents reused-CCB abort race\n");
 
 	/* 12. SCSI_CHECK -> XS_BUSY + SCSI_CHECK (NetBSD scsipi contract) */
-	hw.cir = encode_assign(0, 4, 0, CORV_ASSIGN_SET, true);
+	hw.cir = encode_assign(0, 0, 4, 0, CORV_ASSIGN_SET, true);
 	hw_write_attn(&hw, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
 	hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
 	hw.fault_status = TEST_SCSI_CHECK;
@@ -534,7 +563,26 @@ main(void)
 	assert(map_scsi_error(tsb.tsb_dev_status, tsb.tsb_cmd_error) == TEST_XS_BUSY);
 	printf("[PASS] 12. SCSI_CHECK (0x02) maps to XS_BUSY for NetBSD REQUEST SENSE\n");
 
+	/* 13. REMOVE_ALL fails 0xCF while any LDN is active; direct overwrite succeeds */
+	hw.fault_status = 0;
+	hw.cir = 0x0200;
+	hw_write_attn(&hw, CORV_ATTN_LONG_SCB | 0);
+	assert(hw.active_count == 1 && hw.ldn[0].active);
+	hw.cir = encode_assign(0, 0, 0, 0, CORV_ASSIGN_REMOVE, true);
+	hw_write_attn(&hw, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
+	assert(hw.isr == (CORV_ISR_CMD_FAIL | CORV_LDN_HBA));
+	hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
+	assert(hw.ldn[0].mapped);
+	hw.cir = encode_assign(1, 1, 9, 2, CORV_ASSIGN_SET, true);
+	hw_write_attn(&hw, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
+	assert(hw.isr == (CORV_ISR_IMM_OK | CORV_LDN_HBA));
+	hw_write_attn(&hw, CORV_ATTN_EOI | CORV_LDN_HBA);
+	assert(hw.ldn[1].mapped && hw.ldn[1].bus == 1 && hw.ldn[1].target == 9);
+	hw_complete_async_ldn(&hw, 0);
+	hw_write_attn(&hw, CORV_ATTN_EOI | 0);
+	printf("[PASS] 13. REMOVE_ALL rejected (0xCF) while busy; idle LDN direct overwrite OK\n");
+
 	free(hw.ram);
-	printf("ALL 12 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.\n");
+	printf("ALL 13 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.\n");
 	return 0;
 }

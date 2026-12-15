@@ -19,6 +19,7 @@
 #define SCSI_PHASE_DATA_OUT	0x00
 #define SCSI_PHASE_STATUS	0x03
 #define SCSI_STATUS_OK		0x00
+#define SCSI_BUS_MAX		2
 #define DEVICE_MCA		0x01
 #define TIMER_USEC		1ULL
 
@@ -36,9 +37,10 @@ typedef struct _device_t {
 	void (*force_redraw)(void *);
 	const void *config;
 	const char *short_name;
+	uint32_t (*scsi_buses)(const struct _device_t *);
 } device_t;
 
-typedef struct { uint8_t temp_buffer[65536]; } scsi_common_t;
+typedef struct { uint8_t temp_buffer[65536]; uint8_t fill_byte; } scsi_common_t;
 typedef struct {
 	int present;
 	int phase;
@@ -48,7 +50,8 @@ typedef struct {
 	scsi_common_t *sc;
 } scsi_device_t;
 
-static scsi_device_t scsi_devices[2][16];
+static scsi_device_t scsi_devices[SCSI_BUS_MAX][16];
+static uint8_t g_next_bus;
 static uint8_t g_ram[256 * 1024];
 static int g_phase1_calls;
 static int g_irq_level;
@@ -82,7 +85,7 @@ static void io_removehandler(uint16_t b, int s, void *rb, void *rw, void *rl,
 static void mca_add(void *r, void *w, void *f, void *rst, void *p) {
 	(void)r; (void)w; (void)f; (void)rst; (void)p;
 }
-static uint8_t scsi_get_bus(void) { return 0; }
+static uint8_t scsi_get_bus(void) { return g_next_bus < SCSI_BUS_MAX ? g_next_bus++ : 0xff; }
 static void scsi_bus_set_speed(uint8_t b, double s) { (void)b; (void)s; }
 static int scsi_device_present(scsi_device_t *d) { return d->present; }
 static void scsi_device_identify(scsi_device_t *d, uint8_t lun) { d->last_lun = lun; }
@@ -126,7 +129,8 @@ scsi_device_command_phase0(scsi_device_t *dev, uint8_t *cdb)
 		int32_t len = 512;
 		stub_set_buf_len(&dev->buffer_length, &len);
 		dev->phase = SCSI_PHASE_DATA_IN;
-		memset(dev->sc->temp_buffer, 0x77, (size_t)len);
+		memset(dev->sc->temp_buffer,
+		    dev->sc->fill_byte ? dev->sc->fill_byte : 0x77, (size_t)len);
 	} else if (cdb[0] == 0x2a) { /* WRITE(10), 1 sector = 512 bytes */
 		int32_t len = 512;
 		stub_set_buf_len(&dev->buffer_length, &len);
@@ -160,22 +164,35 @@ scsi_device_command_phase1(scsi_device_t *dev)
 int
 main(void)
 {
-	static scsi_common_t disk_sc, disk5_sc;
+	static scsi_common_t disk_sc, disk5_sc, bus1_disk4_sc;
 	memset(&scsi_devices, 0, sizeof(scsi_devices));
 	memset(g_ram, 0, sizeof(g_ram));
+	g_next_bus = 0;
+	disk_sc.fill_byte = 0x77;
+	bus1_disk4_sc.fill_byte = 0xbb;
 	scsi_devices[0][4].present = 1;
 	scsi_devices[0][4].sc = &disk_sc;
 	scsi_devices[0][5].present = 1;
 	scsi_devices[0][5].sc = &disk5_sc;
+	scsi_devices[1][4].present = 1;
+	scsi_devices[1][4].sc = &bus1_disk4_sc;
 
 	corvette_t *c = (corvette_t *)corv_init(&corvette_device);
+	assert(corvette_device.scsi_buses(&corvette_device) == 2);
+	assert(c->bus_id[0] == 0 && c->bus_id[1] == 1);
 	corv_mca_write(2, 0x01, c); /* Enable MCA slot (POS2 bit 0) */
 	corv_io_writeb(5, CTRL_RESET, c);
 	corv_io_writeb(5, CTRL_DMA_ENA | CTRL_IRQ_ENA, c);
 	assert(corv_io_readb(6, c) == CORV_LDN_HBA);
 	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
 
-	/* Map LDN 0 -> target 4, lun 2 */
+	/* Clear default LDNs with single REMOVE_ALL (Bit 23 = 1) */
+	corv_io_writel(0, CMD_ASSIGN | (1u << 23), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	/* Map LDN 0 -> Bus 0, target 4, lun 2 */
 	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (4u << 20) | (2u << 24), c);
 	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
 	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
@@ -269,7 +286,7 @@ main(void)
 	assert(tsb.cmd_error == 0x22 && tsb.residual_byte_count == 256);
 	printf("[PASS] E3 (H1b): Short DATA OUT (256B < 512B) rejected without phase1 commit\n");
 
-	/* ---- E4: Pending SCB completion + ABORT sequences 0x10 then 0xA0 ---- */
+	/* ---- E4 (F5): Pending SCB completion + ABORT silently dropped (single IRQ) ---- */
 	memset(&scb, 0, sizeof(scb));
 	scb.command = CMD_SEND_OTHER_SCSI;
 	scb.enable = ENABLE_RD | 0x0400;
@@ -280,14 +297,14 @@ main(void)
 	memcpy(g_ram + 0x100, &scb, sizeof(scb));
 	corv_io_writel(0, 0x100, c);
 	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
-	corv_timer_callback(c); /* 0x10 pending */
+	corv_timer_callback(c); /* 0x10 pending in ISR */
 	corv_io_writel(0, CMD_ABORT, c);
-	corv_io_writeb(4, ATTN_IMM_CMD | 0, c); /* 0xA0 queued behind 0x10 */
+	corv_io_writeb(4, ATTN_IMM_CMD | 0, c); /* Rev 0x77: silently dropped! */
 	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
 	corv_io_writeb(4, ATTN_EOI | 0, c);
-	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | 0));
-	corv_io_writeb(4, ATTN_EOI | 0, c);
-	printf("[PASS] E4 (C2): Production emulator sequences pending 0x10 then delayed 0xA0\n");
+	/* NO second 0xA0 interrupt may be pending! */
+	assert(!(c->status & STATUS_IRQ) && g_irq_level == 0);
+	printf("[PASS] E4 (F5): Pending 0x10 + IM_ABORT emits 1 IRQ only (0xA0 silently dropped)\n");
 
 	/* ---- E5 (R3): Short DATA OUT WITHOUT SUPPRESS_SHORT never commits ---- */
 	g_phase1_calls = 0;
@@ -374,11 +391,15 @@ main(void)
 	corv_timer_callback(c);
 	assert(g_ram[0x15000] == 0x00 && g_ram[0x151ff] == 0x00 && g_phase1_calls == 0);
 
-	/* Re-enable slot & reset; verify BCR DMA=0 alone also prevents DMA execution */
+	/* Re-enable slot & reset; clear default LDNs via REMOVE_ALL before ASSIGN */
 	corv_mca_write(2, 0x01, c);
 	corv_io_writeb(5, CTRL_RESET, c);
 	corv_io_writeb(5, CTRL_DMA_ENA | CTRL_IRQ_ENA, c);
 	assert(corv_io_readb(6, c) == CORV_LDN_HBA);
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	corv_io_writel(0, CMD_ASSIGN | (1u << 23), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
 	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
 	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (4u << 20) | (0u << 24), c);
 	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
@@ -428,7 +449,27 @@ main(void)
 	assert(disk5_sc.temp_buffer[0] == 0x00 && disk5_sc.temp_buffer[511] == 0x00);
 	printf("[PASS] E8 (R8a): SET_LDN against active write rejected; original target 4 preserved\n");
 
-	/* ---- E9 (R8b): REMOVE_LDN against active command preserves mapping until completion ---- */
+	/* ---- E9 (F2): REMOVE_ALL fails 0xCF while ANY LDN active; wipes ALL 0..14 when idle ---- */
+	/* Also map LDN 1 -> target 5 so we verify REMOVE_ALL wipes multiple LDNs */
+	corv_io_writel(0, CMD_ASSIGN | (1u << 16) | (5u << 20), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	/* Duplicate (bus 0, target 4, lun 0) on LDN 2 must fail 0xEF */
+	corv_io_writel(0, CMD_ASSIGN | (2u << 16) | (4u << 20), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	/* Own adapter ID (7) must fail 0xEF; reserved bits 30:29 must fail 0xCF */
+	corv_io_writel(0, CMD_ASSIGN | (2u << 16) | (7u << 20), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	corv_io_writel(0, CMD_ASSIGN | (2u << 16) | (3u << 20) | 0x20000000u, c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_FAIL | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
 	memset(&scb, 0, sizeof(scb));
 	scb.command = CMD_SEND_OTHER_SCSI;
 	scb.enable = ENABLE_RD | 0x0400;
@@ -441,14 +482,21 @@ main(void)
 	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
 	assert(c->ldn[0].active == 1);
 
-	/* REMOVE_LDN (bit 23 = 1) against active LDN 0 must be rejected */
-	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (1u << 23), c);
+	/* REMOVE_ALL (bit 23 = 1) even naming idle LDN 1 MUST fail 0xCF while LDN 0 active! */
+	corv_io_writel(0, CMD_ASSIGN | (1u << 16) | (1u << 23), c);
 	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
 	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_FAIL | CORV_LDN_HBA));
 	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
-	assert(c->ldn[0].mapped == 1 && c->ldn[0].target == 4 && c->ldn[0].active == 1);
+	assert(c->ldn[0].mapped == 1 && c->ldn[1].mapped == 1 && c->ldn[0].active == 1);
 
-	/* Pending command completes cleanly, then REMOVE_LDN succeeds */
+	/* Direct SET overwrite on idle LDN 1 while LDN 0 is active MUST succeed (0xAF) */
+	corv_io_writel(0, CMD_ASSIGN | (1u << 16) | (5u << 20) | (1u << 24), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->ldn[1].mapped == 1 && c->ldn[1].target == 5 && c->ldn[1].lun == 1);
+
+	/* Pending command completes cleanly, then REMOVE_ALL wipes BOTH LDN 0 and LDN 1 */
 	corv_timer_callback(c);
 	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
 	corv_io_writeb(4, ATTN_EOI | 0, c);
@@ -456,8 +504,8 @@ main(void)
 	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
 	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
 	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
-	assert(c->ldn[0].mapped == 0);
-	printf("[PASS] E9 (R8b): REMOVE_LDN against active cmd rejected; succeeds after completion\n");
+	assert(c->ldn[0].mapped == 0 && c->ldn[1].mapped == 0);
+	printf("[PASS] E9 (F2): REMOVE_ALL rejected (0xCF) while busy, wipes 0..14 when idle; direct overwrite OK\n");
 
 	/* ---- E10 (R15): Three-LDN interrupt fairness (FIFO prevents LDN 2 starvation) ---- */
 	corv_raise_irq(c, 0, IRQ_TYPE_SCB_COMPLETE);
@@ -486,7 +534,7 @@ main(void)
 	assert(ldn2_first_eoi == 2 && ldn_hits[2] == 1 && g_irq_level == 0);
 	printf("[PASS] E10 (R15): Three-LDN FIFO interrupt delivery serves LDN 2 on EOI #2 (zero starvation)\n");
 
-	/* ---- E11 (R16): Queued SCB completion behind another LDN preserved when ABORT arrives ---- */
+	/* ---- E11 (F5): Queued SCB completion behind another LDN silently drops late ABORT ---- */
 	corv_raise_irq(c, 0, IRQ_TYPE_SCB_COMPLETE); /* Active in irq_status */
 	corv_raise_irq(c, 1, IRQ_TYPE_SCB_COMPLETE); /* Queued behind LDN 0 */
 	/* Submit ABORT on LDN 1 while LDN 1's 0x11 completion is still queued */
@@ -498,13 +546,125 @@ main(void)
 	/* Next MUST be LDN 1's original SCB_COMPLETE (0x11), NOT overwritten by 0xA1 */
 	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 1));
 	corv_io_writeb(4, ATTN_EOI | 1, c);
-	/* Followed in order by LDN 1's ABORT IMM_COMPLETE (0xA1) */
-	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | 1));
-	corv_io_writeb(4, ATTN_EOI | 1, c);
+	/* Rev 0x77: NO trailing 0xA1 queued; interrupt line deasserted cleanly */
 	assert(!(c->status & STATUS_IRQ) && g_irq_level == 0);
-	printf("[PASS] E11 (R16): Queued LDN 1 completion (0x11) preserved ahead of ABORT ack (0xA1)\n");
+	printf("[PASS] E11 (F5): Queued LDN 1 completion (0x11) preserved & late ABORT silently dropped\n");
+
+	/* ---- E12 (F1): GET_POS_INFO returns exact Rev 0x77 layout ---- */
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_GET_POS_INFO;
+	scb.enable = ENABLE_RD;
+	scb.buf_addr = 0x5000;
+	scb.buf_len = 256;
+	scb.tsb_addr = 0x2000;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	corv_pos_info_t pi;
+	memcpy(&pi, g_ram + 0x5000, sizeof(pi));
+	assert(pi.pos_id == 0x8efc && pi.int_level == 0x0e &&
+	    pi.connector_size == 0x0077 && pi.num_luns == 0x20 &&
+	    pi.num_puns == 0x1e && pi.pacing_factor == 0x64 &&
+	    pi.num_ldns == 0x10 && pi.eoi_off == 0x01 && pi.max_busy == 0x1e &&
+	    pi.cache_stat == 0xffff && pi.pos_4b == 0x08 &&
+	    pi.max_overlap == 0x00fa && pi.num_bus == 0x0001);
+	printf("[PASS] E12 (F1): GET_POS_INFO returns exact Rev 0x77 constants (conn=0x0077, luns=32, puns=30)\n");
+
+	/* ---- E13 (F3): 18-segment S/G rejected with ISR 0xE0 (no TSB); 17-segment succeeds ---- */
+	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (4u << 20), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	memset(g_ram + 0x2000, 0xaa, sizeof(tsb)); /* Sentinel: TSB must NOT be written */
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = ENABLE_RD | ENABLE_PT;
+	scb.lba_or_cdblen = 10;
+	scb.buf_addr = 0x3000;
+	scb.buf_len = 18 * (uint32_t)sizeof(corv_sge_t); /* 144 > 0x88! */
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x28;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	assert(g_ram[0x2000] == 0xaa); /* No TSB written */
+
+	/* 17-segment S/G (136 bytes = 0x88) succeeds cleanly */
+	scb.buf_len = 17 * (uint32_t)sizeof(corv_sge_t);
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	printf("[PASS] E13 (F3): 18-seg S/G rejected (ISR 0xE0, no TSB); 17-seg S/G succeeds\n");
+
+	/* ---- E14 (F4): Dual-bus Bit 28 routes Bus 0 target 4 vs Bus 1 target 4 independently ---- */
+	corv_io_writel(0, CMD_ASSIGN | (1u << 16) | (4u << 20) | (1u << 28), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = ENABLE_RD;
+	scb.lba_or_cdblen = 10;
+	scb.buf_addr = 0x14000;
+	scb.buf_len = 512;
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x28;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c); /* Bus 0 target 4 -> 0x77 */
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	assert(g_ram[0x14000] == 0x77);
+
+	scb.buf_addr = 0x14800;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 1, c); /* Bus 1 target 4 -> 0xBB */
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 1));
+	corv_io_writeb(4, ATTN_EOI | 1, c);
+	assert(g_ram[0x14800] == 0xbb);
+	printf("[PASS] E14 (F4): Dual-bus ASSIGN bit 28 isolates Bus 0 (0x77) vs Bus 1 (0xBB) target 4\n");
+
+	/* ---- E15 (F6): 0x241F rejects CDB > 12, odd CDB len, and Group 2 with cdb_len == 0 ---- */
+	memset(g_ram + 0x2000, 0xcc, sizeof(tsb));
+	scb.lba_or_cdblen = 16; /* > 12 */
+	scb.u2.cdb[0] = 0x88;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+
+	scb.lba_or_cdblen = 7; /* Odd explicit CDB length */
+	scb.u2.cdb[0] = 0x28;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+
+	scb.lba_or_cdblen = 0; /* Group 2 opcode (0x40..0x5F) with cdb_len == 0 */
+	scb.u2.cdb[0] = 0x43;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	assert(g_ram[0x2000] == 0xcc); /* No TSB written on any 0xE0 rejection */
+	printf("[PASS] E15 (F6): 0x241F rejects CDB>12, odd CDB len, and Group 2 cdb_len=0 (ISR 0xE0, no TSB)\n");
 
 	corv_close(c);
-	printf("ALL 11 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
+	printf("ALL 15 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
 	return 0;
 }

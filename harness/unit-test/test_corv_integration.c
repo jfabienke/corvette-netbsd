@@ -29,10 +29,14 @@ extern int emu_timer_pending(void);
 extern void emu_step_timer(void);
 extern int emu_irq_asserted(void);
 extern void emu_set_fault_check_cond(int en);
+extern void emu_set_separate_bus(int en);
+extern void emu_set_bus1_adapter_id(int id);
 extern uint8_t emu_disk11_last_lun(void);
 extern int emu_disk11_mode_select_writes(void);
 extern const uint8_t *emu_disk4_sectors(void);
 extern const uint8_t *emu_disk11_sectors(void);
+extern const uint8_t *emu_bus1_disk4_sectors(void);
+extern const uint8_t *emu_bus1_disk7_sectors(void);
 
 /* ---- Minimal NetBSD kernel shims backed by shared guest DMA RAM ---- */
 #ifndef __packed
@@ -392,9 +396,10 @@ main(void)
 	corv_mca_attach(NULL, (device_t)1, &ma);
 	assert(!sc.sc_offline && sc.sc_is_corvette && sc.sc_is_32bit_slot);
 	assert(sc.sc_data_dmat == &mca32_bus_dma_tag);
-	assert(sc.sc_adapter_id == 7 && sc.sc_ntargets == 16 && sc.sc_irq == 14);
-	assert(sc.sc_nbus == 1 && emu_irq_asserted() == 0);
-	printf("[PASS] I1: Full corv_mca_attach() on live scsi_corvette.c (id=7, 16 targets, irq=14, mca32_bus_dma_tag)\n");
+	assert(sc.sc_separate_bus && sc.sc_adapter_id[0] == 7 &&
+	    sc.sc_adapter_id[1] == 7 && sc.sc_ntargets == 16 && sc.sc_irq == 14);
+	assert(sc.sc_nbus == 2 && emu_irq_asserted() == 0);
+	printf("[PASS] I1: Full corv_mca_attach() on live scsi_corvette.c (id=7/7, 2 buses, 16 targets, irq=14, mca32)\n");
 
 	/* Unaligned guest RAM data buffers above the 16 MB ISA bounce boundary */
 	uint8_t *buf_a = emu_ram_base() + 0x1020800;
@@ -706,17 +711,179 @@ main(void)
 	/* Fire timeout on LDN 1 -> driver sends CMD_ABORT while LDN 1's 0x11 is queued */
 	corv_timeout(&sc.sc_ccbs[1]);
 
-	/* Drain all interrupts via production corv_intr() */
+	/* Drain all interrupts via production corv_intr(): Rev 0x77 delivers ONLY 2 IRQs (0x10 & 0x11) */
 	int isr_loops = 0;
-	while (emu_irq_asserted() > 0 && isr_loops++ < 10)
-		corv_intr(&sc);
-	assert(emu_irq_asserted() == 0);
+	while (emu_irq_asserted() > 0 && isr_loops < 10) {
+		assert(corv_intr(&sc) == 1);
+		isr_loops++;
+	}
+	assert(isr_loops == 2 && emu_irq_asserted() == 0);
 	assert(g_done_count == 2);
 	assert(xs_low.error == XS_NOERROR);
 	/* Committed write MUST report XS_NOERROR (resid=0), NEVER XS_TIMEOUT! */
 	assert(xs_high.error == XS_NOERROR && xs_high.resid == 0);
 	assert(!sc.sc_ldn[1].ldn_busy && !sc.sc_ldn[1].ldn_abort_ack_pending);
-	printf("[PASS] I10 (R16): Queued write behind LDN 0 + late ABORT reports XS_NOERROR & drains 0xA1\n");
+	assert(!sc.sc_ccbs[1].ccb_armed && sc.sc_reset_gen == 0);
+	/* LDN 1 is immediately reusable without waiting for a nonexistent 0xA1 */
+	xs_high.error = 0;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_high);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs_high.error == XS_NOERROR && sc.sc_reset_gen == 0);
+	printf("[PASS] I10 (F5): Queued write + late ABORT drains in 2 IRQs (0xA1 dropped) & LDN 1 immediately reusable\n");
+
+	/* ---- I11 (F4): Dual-bus Bus 0 vs Bus 1 target 4 isolation (zero aliasing) ---- */
+	struct scsipi_periph p_b1_t4 = { .periph_target = 4, .periph_lun = 0 };
+	memset(buf_a, 0x11, 512);
+	memset(&xs, 0, sizeof(xs));
+	xs.xs_periph = &p4;
+	xs.xs_control = XS_CTL_DATA_OUT;
+	xs.cmdlen = 10;
+	xs.cmd[0] = 0x2a;
+	xs.cmd[5] = 8; /* LBA 8 */
+	xs.cmd[8] = 1;
+	xs.data = buf_a;
+	xs.datalen = 512;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR);
+
+	memset(buf_a, 0x22, 512);
+	xs.xs_periph = &p_b1_t4;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[1], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR);
+
+	/* Verify backing stores are completely independent (zero Bus 0/1 aliasing!) */
+	assert(emu_disk4_sectors()[8 * 512] == 0x11 &&
+	    emu_disk4_sectors()[8 * 512 + 511] == 0x11);
+	assert(emu_bus1_disk4_sectors()[8 * 512] == 0x22 &&
+	    emu_bus1_disk4_sectors()[8 * 512 + 511] == 0x22);
+
+	/* Read back Bus 0 and Bus 1 target 4 independently */
+	memset(buf_b, 0, 512);
+	xs.xs_periph = &p4;
+	xs.xs_control = XS_CTL_DATA_IN;
+	xs.cmd[0] = 0x28;
+	xs.data = buf_b;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR && buf_b[0] == 0x11);
+
+	memset(buf_b, 0, 512);
+	xs.xs_periph = &p_b1_t4;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[1], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR && buf_b[0] == 0x22);
+	printf("[PASS] I11 (F4): Dual-bus Bus 0 (0x11) vs Bus 1 (0x22) target 4 zero-aliasing verified\n");
+
+	/* ---- I12 (F2): Live LRU eviction under active load (direct overwrite, zero REMOVE_ALL) ---- */
+	memset(&xs_low, 0, sizeof(xs_low));
+	xs_low.xs_periph = &p4;
+	xs_low.xs_control = XS_CTL_DATA_IN;
+	xs_low.cmdlen = 10;
+	xs_low.cmd[0] = 0x28;
+	xs_low.cmd[5] = 8;
+	xs_low.cmd[8] = 1;
+	xs_low.data = buf_b;
+	xs_low.datalen = 512;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	assert(sc.sc_ldn[0].ldn_busy && sc.sc_active_count == 1);
+
+	/* Allocate 17 distinct (bus, target, lun) entries while LDN 0 stays actively busy */
+	mutex_enter(&sc.sc_lock);
+	for (int d = 0; d < 17; d++) {
+		int t = (d % 6);
+		int l = 1 + (d / 6);
+		int ldn = corv_alloc_ldn(&sc, 0, t, l);
+		assert(ldn >= 1 && ldn < CORV_LDN_MAX);
+		sc.sc_ldn[ldn].ldn_reserved = false;
+	}
+	mutex_exit(&sc.sc_lock);
+	/* Active LDN 0 completes cleanly with zero errors or HBA resets */
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs_low.error == XS_NOERROR && sc.sc_reset_gen == 0);
+	printf("[PASS] I12 (F2): Live Corvette LRU eviction under active load succeeds (direct overwrite)\n");
+
+	/* ---- I13 (F6): Odd CDB length rejected cleanly without touching emulator ---- */
+	struct scsipi_xfer xs_odd;
+	memset(&xs_odd, 0, sizeof(xs_odd));
+	xs_odd.xs_periph = &p4;
+	xs_odd.xs_control = XS_CTL_DATA_IN;
+	xs_odd.cmdlen = 7;
+	xs_odd.data = buf_b;
+	xs_odd.datalen = 512;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_odd);
+	assert(g_done_count == 1 && xs_odd.error == XS_DRIVER_STUFFUP &&
+	    emu_irq_asserted() == 0);
+	printf("[PASS] I13 (F6): Odd CDB length (7B) rejected with XS_DRIVER_STUFFUP\n");
+
+	/* Cleanup first attach instance */
+	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
+	for (i = 0; i < CORV_LDN_MAX; i++)
+		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
+
+	/* ---- I14 (F1/F4): Independent Bus 1 host ID (6) + Combined Mode attach (1 ch, 8 tgt) ---- */
+	emu_init();
+	emu_set_bus1_adapter_id(6);
+	g_pool_ram_cursor = 0x1000;
+	memset(&sc, 0, sizeof(sc));
+	memset(&ma, 0, sizeof(ma));
+	g_dev_priv = &sc;
+	ma.ma_id = MCA_PRODUCT_IBM_SCSI2_FW;
+	ma.ma_slot = 2;
+	ma.ma_dmat = &g_default_dmat;
+	for (i = 2; i <= 5; i++)
+		ma.ma_pos[i] = emu_mca_read((uint16_t)i);
+	corv_mca_attach(NULL, (device_t)1, &ma);
+	assert(!sc.sc_offline && sc.sc_separate_bus && sc.sc_nbus == 2 &&
+	    sc.sc_ntargets == 16 && sc.sc_adapter_id[0] == 7 &&
+	    sc.sc_adapter_id[1] == 6 && sc.sc_chan[1].chan_id == 6);
+
+	/* Bus 1 target 6 (own ID) rejected with XS_SELTIMEOUT; Bus 1 target 7 succeeds! */
+	struct scsipi_periph p_b1_t6 = { .periph_target = 6, .periph_lun = 0 };
+	struct scsipi_periph p_b1_t7 = { .periph_target = 7, .periph_lun = 0 };
+	buf_a = emu_ram_base() + 0x1020800;
+	memset(&xs, 0, sizeof(xs));
+	xs.xs_periph = &p_b1_t6;
+	xs.xs_control = XS_CTL_DATA_IN;
+	xs.cmdlen = 10;
+	xs.cmd[0] = 0x25;
+	xs.data = buf_a;
+	xs.datalen = 8;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[1], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(g_done_count == 1 && xs.error == XS_SELTIMEOUT);
+
+	xs.xs_periph = &p_b1_t7;
+	xs.error = 0;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[1], ADAPTER_REQ_RUN_XFER, &xs);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs.error == XS_NOERROR && buf_a[3] == 255);
+
+	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
+	for (i = 0; i < CORV_LDN_MAX; i++)
+		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
+
+	/* Combined Mode (pos4b = 0x00) -> 1 channel, 8 targets, 32-bit DMA still enabled */
+	emu_init();
+	emu_set_separate_bus(0);
+	g_pool_ram_cursor = 0x1000;
+	memset(&sc, 0, sizeof(sc));
+	g_dev_priv = &sc;
+	for (i = 2; i <= 5; i++)
+		ma.ma_pos[i] = emu_mca_read((uint16_t)i);
+	corv_mca_attach(NULL, (device_t)1, &ma);
+	assert(!sc.sc_offline && sc.sc_is_32bit_slot && !sc.sc_separate_bus &&
+	    sc.sc_nbus == 1 && sc.sc_ntargets == 8 && sc.sc_adapter_id[0] == 7);
+	printf("[PASS] I14 (F1/F4): Independent Bus 1 host ID (6) & Combined Mode (1 ch, 8 tgt) verified\n");
 
 	/* Cleanup allocated stub DMA maps */
 	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
@@ -724,6 +891,6 @@ main(void)
 		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
 	emu_close();
 
-	printf("ALL 10 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	printf("ALL 14 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
 	return 0;
 }

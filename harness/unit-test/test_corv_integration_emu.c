@@ -18,6 +18,7 @@
 #define SCSI_PHASE_DATA_OUT	0x00
 #define SCSI_PHASE_STATUS	0x03
 #define SCSI_STATUS_OK		0x00
+#define SCSI_BUS_MAX		2
 #define DEVICE_MCA		0x01
 #define TIMER_USEC		1ULL
 
@@ -39,6 +40,7 @@ typedef struct _device_t {
 	void (*force_redraw)(void *);
 	const void *config;
 	const char *short_name;
+	uint32_t (*scsi_buses)(const struct _device_t *);
 } device_t;
 
 typedef struct {
@@ -59,9 +61,12 @@ typedef struct {
 	scsi_common_t *sc;
 } scsi_device_t;
 
-static scsi_device_t scsi_devices[2][16];
+static scsi_device_t scsi_devices[SCSI_BUS_MAX][16];
+static uint8_t g_next_bus;
 static scsi_common_t g_disk4;
 static scsi_common_t g_disk11;
+static scsi_common_t g_bus1_disk4;
+static scsi_common_t g_bus1_disk7;
 static uint8_t *g_sim_ram;
 static int g_irq_level;
 
@@ -94,7 +99,7 @@ static void io_removehandler(uint16_t b, int s, void *rb, void *rw, void *rl,
 static void mca_add(void *r, void *w, void *f, void *rst, void *p) {
 	(void)r; (void)w; (void)f; (void)rst; (void)p;
 }
-static uint8_t scsi_get_bus(void) { return 0; }
+static uint8_t scsi_get_bus(void) { return g_next_bus < SCSI_BUS_MAX ? g_next_bus++ : 0xff; }
 static void scsi_bus_set_speed(uint8_t b, double s) { (void)b; (void)s; }
 static int scsi_device_present(scsi_device_t *d) { return d->present; }
 static void scsi_device_identify(scsi_device_t *d, uint8_t lun) {
@@ -228,12 +233,19 @@ emu_init(void)
 	memset(&scsi_devices, 0, sizeof(scsi_devices));
 	memset(&g_disk4, 0, sizeof(g_disk4));
 	memset(&g_disk11, 0, sizeof(g_disk11));
+	memset(&g_bus1_disk4, 0, sizeof(g_bus1_disk4));
+	memset(&g_bus1_disk7, 0, sizeof(g_bus1_disk7));
+	g_next_bus = 0;
 	g_irq_level = 0;
 
 	scsi_devices[0][4].present = 1;
 	scsi_devices[0][4].sc = &g_disk4;
 	scsi_devices[0][11].present = 1;
 	scsi_devices[0][11].sc = &g_disk11;
+	scsi_devices[1][4].present = 1;
+	scsi_devices[1][4].sc = &g_bus1_disk4;
+	scsi_devices[1][7].present = 1;
+	scsi_devices[1][7].sc = &g_bus1_disk7;
 
 	g_corv = (corvette_t *)corv_init(&corvette_device);
 	/* PS/2 POST configures POS2 bit 0 (Card Enable) + I/O 0x3540 */
@@ -275,7 +287,15 @@ void emu_step_timer(void) {
 }
 int emu_irq_asserted(void) { return g_irq_level; }
 void emu_set_fault_check_cond(int en) { g_corv->fault_check_cond = en; }
+void emu_set_separate_bus(int en) {
+	corv_mca_write(7, en ? 0x08 : 0x00, g_corv);
+}
+void emu_set_bus1_adapter_id(int id) {
+	corv_mca_write(4, (uint8_t)(((id & 0x0f) << 3) | 0x04), g_corv);
+}
 uint8_t emu_disk11_last_lun(void) { return g_disk11.last_lun; }
 int emu_disk11_mode_select_writes(void) { return g_disk11.mode_select_writes; }
 const uint8_t *emu_disk4_sectors(void) { return g_disk4.sectors; }
 const uint8_t *emu_disk11_sectors(void) { return g_disk11.sectors; }
+const uint8_t *emu_bus1_disk4_sectors(void) { return g_bus1_disk4.sectors; }
+const uint8_t *emu_bus1_disk7_sectors(void) { return g_bus1_disk7.sectors; }

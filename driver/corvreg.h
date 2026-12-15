@@ -63,7 +63,9 @@
 #define CORV_ISR_EVENT_MASK	0xf0
 #define CORV_ISR_LDN_MASK	0x0f
 
+#define CORV_ISR_RESET_OK	0x00	/* Hardware reset POST complete (0x0F) */
 #define CORV_ISR_SCB_OK		0x10	/* SCB completed normally */
+#define CORV_ISR_BUS_FAULT	0x30	/* POST complete w/ SCSI bus fault (0x3F) */
 #define CORV_ISR_SCB_RETRY	0x50	/* SCB completed with retries */
 #define CORV_ISR_SG_FULL	0x60	/* Loop scatter buffer full */
 #define CORV_ISR_HW_FAIL	0x70	/* Adapter hardware failure */
@@ -90,8 +92,8 @@
 #define CORV_IMM_ABORT		0x040f	/* Abort command on LDN */
 #define CORV_IMM_FORMAT_PREP	0x0417	/* Format prepare */
 
-#define CORV_ASSIGN_SET		0	/* Bit 23 = 0: assign LDN */
-#define CORV_ASSIGN_REMOVE	1	/* Bit 23 = 1: remove/unmap LDN */
+#define CORV_ASSIGN_SET		0	/* Bit 23 = 0: assign/overwrite LDN */
+#define CORV_ASSIGN_REMOVE	1	/* Bit 23 = 1: Corvette = REMOVE ALL LDNs 0..14 (0xCF if any busy); Spock = remove single LDN */
 
 /*
  * SCB Command Words (little-endian)

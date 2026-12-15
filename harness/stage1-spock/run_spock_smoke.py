@@ -151,7 +151,7 @@ def main() -> int:
 
         for needle in (
             "corv0 at mca0 slot 3 iobase 0x3540 irq 14 scsi-id 7: IBM SCSI Adapter (Spock)",
-            "corv0: 24-bit bounce-safe DMA (32 S/G segments)",
+            "corv0: 24-bit bounce-safe DMA (17 S/G segments)",
             "scsibus0 at corv0: 8 targets, 8 luns per target",
             "sd0 at scsibus0 target 0 lun 0",
         ):

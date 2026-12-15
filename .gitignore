@@ -1,6 +1,18 @@
 refs/
+build/
 *.o
 *.ko
 *.img
 *.iso
-build/
+*.flp
+
+# Dirty-room reverse-engineering collateral (never commit)
+dirty-room/
+refs/ardent-tool/firmware/
+*.asm
+*.bin
+*.BIN
+*.exe
+*.EXE
+rev77_*
+

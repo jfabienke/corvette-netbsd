@@ -178,7 +178,7 @@ def main() -> int:
         for needle in (
             "total memory = 32380 KB",
             "corv0 at mca0 slot 3 iobase 0x3540 irq 14 scsi-id 7",
-            "corv0: 32-bit zero-copy DMA (32 S/G segments)",
+            "corv0: 32-bit zero-copy DMA (17 S/G segments)",
             "sd0 at scsibus0 target 0 lun 0",
             "sd1 at scsibus0 target 4 lun 0",
             "sd2 at scsibus0 target 11 lun 0",

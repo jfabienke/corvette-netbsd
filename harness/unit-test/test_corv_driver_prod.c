@@ -192,6 +192,8 @@ static struct {
 	void (*on_scsipi_done)(struct scsipi_xfer *);
 	int assign_remove_count;
 	int assign_set_count;
+	uint32_t last_assign_cir;
+	bool reset_bus_fault_3f;
 	uint8_t *pos_target_buf;
 	const uint8_t *pos_resp_data;
 	size_t pos_resp_len;
@@ -313,7 +315,7 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 		} else if (prev & 0x80) {
 			if (!g_hw.fail_hw_reset) {
 				g_hw.bsr = 0x04;
-				hw_push_isr(0x0f); /* reset complete */
+				hw_push_isr(g_hw.reset_bus_fault_3f ? 0x3f : 0x0f);
 			} else {
 				g_hw.bsr = 0x01; /* stuck BUSY, no ack */
 			}
@@ -330,6 +332,7 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 			uint16_t cmd = (uint16_t)(g_hw.cir & 0xffff);
 			if (cmd == 0x040e) { /* ASSIGN */
 				bool is_rem = ((g_hw.cir >> 23) & 1) != 0;
+				g_hw.last_assign_cir = g_hw.cir;
 				if (is_rem) {
 					g_hw.assign_remove_count++;
 					if (g_hw.fail_remove_ldn)
@@ -448,15 +451,20 @@ init_test_sc(struct corv_softc *sc, struct corv_dma_pool *pool,
 	g_dev_priv = sc;
 	sc->sc_dev = (device_t)1;
 	sc->sc_is_corvette = true;
-	sc->sc_adapter_id = 7;
+	sc->sc_separate_bus = true;
+	sc->sc_adapter_id[0] = 7;
+	sc->sc_adapter_id[1] = 7;
 	sc->sc_ntargets = 16;
-	sc->sc_nbus = 1;
+	sc->sc_nbus = 2;
 	sc->sc_pool = pool;
 	sc->sc_pool_map = pool_map;
 	sc->sc_pool_paddr = (bus_addr_t)(uintptr_t)pool;
 	sc->sc_adapter.adapt_dev = sc->sc_dev;
-	sc->sc_chan[0].chan_adapter = &sc->sc_adapter;
-	sc->sc_chan[0].chan_channel = 0;
+	for (int b = 0; b < CORV_MAX_BUS; b++) {
+		sc->sc_chan[b].chan_adapter = &sc->sc_adapter;
+		sc->sc_chan[b].chan_channel = b;
+		sc->sc_chan[b].chan_id = sc->sc_adapter_id[b];
+	}
 
 	for (int i = 0; i < CORV_LDN_MAX; i++) {
 		sc->sc_ccbs[i].ccb_sc = sc;
@@ -558,9 +566,10 @@ main(void)
 	assert(sc.sc_offline && g_hw.unload_count == 0 && g_hw.done_count == 0);
 	printf("[PASS] T3 (C2a): CMD_ERR during abort escalates to reset without premature unload\n");
 
-	/* ---- T4 (C2b): SCB completion precedes abort ack -> blocks LDN reuse until IMM_OK ---- */
+	/* ---- T4 (C2b / Spock): SCB completion precedes abort ack -> blocks LDN reuse until IMM_OK ---- */
 	hw_reset_state();
 	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = false; /* Spock delayed-ack contract */
 	g_hw.auto_imm_ack = true;
 	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
 	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
@@ -581,7 +590,7 @@ main(void)
 	assert(reused == 0);
 	sc.sc_ldn[0].ldn_reserved = false;
 	mutex_exit(&sc.sc_lock);
-	printf("[PASS] T4 (C2b): Late ABORT ack blocks LDN reuse until IMM_OK drains\n");
+	printf("[PASS] T4 (C2b/Spock): Late ABORT ack blocks LDN reuse until IMM_OK drains\n");
 
 	/* ---- T5 (C2c): Stray IMM_OK on non-aborting busy LDN ignored ---- */
 	hw_reset_state();
@@ -666,9 +675,27 @@ main(void)
 	assert(!sc.sc_ldn[0].ldn_draining);
 	printf("[PASS] T8: Production callout drain blocks reuse & short-xfer resid=256 preserved\n");
 
-	/* ---- T9: Production 18-device LRU eviction across 15 LDNs ---- */
+	/* ---- T9 (F2): 18-device LRU eviction — Corvette direct overwrite vs Spock REMOVE+SET ---- */
 	hw_reset_state();
 	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	g_hw.auto_imm_ack = true;
+	mutex_enter(&sc.sc_lock);
+	for (int d = 0; d < 18; d++) {
+		int t = (d % 6);
+		int l = (d / 6);
+		int ldn = corv_alloc_ldn(&sc, 0, t, l);
+		assert(ldn >= 0 && ldn < CORV_LDN_MAX);
+		sc.sc_ldn[ldn].ldn_reserved = false;
+	}
+	mutex_exit(&sc.sc_lock);
+	/* Corvette MUST overwrite idle LRU LDNs directly (0 REMOVE_ALLs!) */
+	assert(g_hw.assign_set_count == 18 && g_hw.assign_remove_count == 0);
+
+	/* Spock still issues single-LDN REMOVE before SET on LRU eviction */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = false;
 	g_hw.auto_imm_ack = true;
 	mutex_enter(&sc.sc_lock);
 	for (int d = 0; d < 18; d++) {
@@ -680,7 +707,7 @@ main(void)
 	}
 	mutex_exit(&sc.sc_lock);
 	assert(g_hw.assign_set_count == 18 && g_hw.assign_remove_count == 3);
-	printf("[PASS] T9: Production corv_alloc_ldn() 18-device LRU eviction (18 SET, 3 REMOVE)\n");
+	printf("[PASS] T9 (F2): 18-device LRU eviction (Corvette: 18 SET / 0 REMOVE; Spock: 18 SET / 3 REMOVE)\n");
 
 	/* ---- T10a (R1a): Polled failed reset + POS2 isolation safely completes xs ---- */
 	hw_reset_state();
@@ -718,9 +745,10 @@ main(void)
 	assert(sc.sc_lock.locked == 0);
 	printf("[PASS] T10b (R1): Unisolated polled reset failure retains DMA and halts via explicit panic\n");
 
-	/* ---- T11 (R2a): SCB completes during abort, ack lost -> bounded timer escalates ---- */
+	/* ---- T11 (R2a / Spock): SCB completes during abort, ack lost -> bounded timer escalates ---- */
 	hw_reset_state();
 	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = false; /* Spock delayed-ack contract */
 	g_hw.auto_imm_ack = true;
 	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
 	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
@@ -737,11 +765,12 @@ main(void)
 	assert(recovered_ldn >= 0);
 	sc.sc_ldn[recovered_ldn].ldn_reserved = false;
 	mutex_exit(&sc.sc_lock);
-	printf("[PASS] T11 (R2): Missing delayed ABORT ack escalates via bounded timer and recovers LDN\n");
+	printf("[PASS] T11 (R2/Spock): Missing delayed ABORT ack escalates via bounded timer and recovers LDN\n");
 
-	/* ---- T12 (R2b): HW_FAIL while awaiting delayed ABORT ack triggers reset ---- */
+	/* ---- T12 (R2b / Spock): HW_FAIL while awaiting delayed ABORT ack triggers reset ---- */
 	hw_reset_state();
 	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = false; /* Spock delayed-ack contract */
 	g_hw.auto_imm_ack = true;
 	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
 	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
@@ -752,7 +781,7 @@ main(void)
 	assert(corv_intr(&sc) == 1);
 	assert(sc.sc_reset_gen == 1 && !sc.sc_ldn[0].ldn_abort_ack_pending);
 	assert(!sc.sc_ccbs[0].ccb_timeout.pending);
-	printf("[PASS] T12 (R2): HW_FAIL during ldn_abort_ack_pending escalates to HBA reset\n");
+	printf("[PASS] T12 (R2/Spock): HW_FAIL during ldn_abort_ack_pending escalates to HBA reset\n");
 
 	/* ---- T13: LDN reused while previous polled loop unwinds leaves new request active ---- */
 	hw_reset_state();
@@ -820,9 +849,10 @@ main(void)
 	assert(g_hw.last_attn == 0);
 	printf("[PASS] T15 (R9): Offline adapter returns 0 on shared IRQ with 0xFF bus without touching registers\n");
 
-	/* ---- T16: Original timeout callout draining when delayed ACK arrives ---- */
+	/* ---- T16 (Spock): Original timeout callout draining when delayed ACK arrives ---- */
 	hw_reset_state();
 	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = false; /* Spock delayed-ack contract */
 	g_hw.auto_imm_ack = true;
 	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
 	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
@@ -840,11 +870,12 @@ main(void)
 	corv_timeout(&sc.sc_ccbs[0]);
 	assert(!sc.sc_ldn[0].ldn_draining && !sc.sc_ccbs[0].ccb_armed);
 	assert(!sc.sc_ccbs[0].ccb_timeout.pending && sc.sc_reset_gen == 0);
-	printf("[PASS] T16: Draining timeout callout with early IMM_OK leaves no spurious reset or timer\n");
+	printf("[PASS] T16 (Spock): Draining timeout callout with early IMM_OK leaves no spurious reset or timer\n");
 
-	/* ---- T17: Original timeout callout draining with missing ACK arms recovery timer ---- */
+	/* ---- T17 (Spock): Original timeout callout draining with missing ACK arms recovery timer ---- */
 	hw_reset_state();
 	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = false; /* Spock delayed-ack contract */
 	g_hw.auto_imm_ack = true;
 	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
 	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
@@ -862,9 +893,9 @@ main(void)
 	/* Bounded recovery timer expires -> escalates to HBA reset */
 	corv_timeout(&sc.sc_ccbs[0]);
 	assert(sc.sc_reset_gen == 1 && !sc.sc_ldn[0].ldn_abort_ack_pending);
-	printf("[PASS] T17: Draining timeout callout with missing ACK arms bounded timer and escalates\n");
+	printf("[PASS] T17 (Spock): Draining timeout callout with missing ACK arms bounded timer and escalates\n");
 
-	/* ---- T18 (R14): Incomplete or invalid GET_POS_INFO must NOT enable 32-bit DMA ---- */
+	/* ---- T18 (R14 / F1): Incomplete/invalid vs Rev 0x77 GET_POS_INFO validation ---- */
 	hw_reset_state();
 	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
 	sc.sc_mca_id = CORV_MCA_ID_CORVETTE;
@@ -877,12 +908,14 @@ main(void)
 	struct corv_pos_info pi_sim;
 	memset(&pi_sim, 0, sizeof(pi_sim));
 	pi_sim.pos_id = htole16(CORV_MCA_ID_CORVETTE);
+	pi_sim.pos_3a = 0xec; /* Bus 0 ID 7 */
 	pi_sim.pos_2 = CORV_POS2_ENABLE;
 	pi_sim.int_level = 14;
-	pi_sim.connector_size = htole16(0x0000);
-	pi_sim.num_luns = 8;
-	pi_sim.num_puns = 16;
-	pi_sim.num_ldns = 15;
+	pi_sim.pos_4a = 0x38; /* Bus 1 ID 7 */
+	pi_sim.connector_size = htole16(0x0077);
+	pi_sim.num_luns = 32;
+	pi_sim.num_puns = 30;
+	pi_sim.num_ldns = 16;
 	pi_sim.pos_4b = CORV_POS4B_SEPARATE_BUS;
 	pi_sim.num_bus = htole16(1);
 
@@ -898,17 +931,32 @@ main(void)
 	assert(corv_get_pos_info(&sc) == EIO);
 	assert(!sc.sc_is_32bit_slot);
 
-	/* Case C: Valid 16-bit MCA connector (0x1000) */
+	/* Case C: Valid 16-bit MCA connector (Rev 0x77: 0x1077) */
 	pi_sim.pos_id = htole16(CORV_MCA_ID_CORVETTE);
-	pi_sim.connector_size = htole16(0x1000);
+	pi_sim.connector_size = htole16(0x1077);
 	assert(corv_get_pos_info(&sc) == 0);
 	assert(!sc.sc_is_32bit_slot);
 
-	/* Case D: Complete valid 32-bit Corvette response */
-	pi_sim.connector_size = htole16(0x0000);
+	/* Case D: Complete valid 32-bit Rev 0x77 Corvette response (0x0077) */
+	pi_sim.connector_size = htole16(0x0077);
 	assert(corv_get_pos_info(&sc) == 0);
-	assert(sc.sc_is_32bit_slot);
-	printf("[PASS] T18 (R14): Truncated/invalid GET_POS_INFO retains 24-bit DMA; complete 32-bit enables it\n");
+	assert(sc.sc_is_32bit_slot && sc.sc_separate_bus && sc.sc_nbus == 2 &&
+	    sc.sc_ntargets == 16);
+
+	/* Case E: Spock 18-byte response (num_puns=7, num_ldns=16, pos_4b=0xff) */
+	sc.sc_mca_id = CORV_MCA_ID_SPOCK_CACHE;
+	sc.sc_is_corvette = false;
+	sc.sc_nbus = 1;
+	sc.sc_ntargets = 8;
+	pi_sim.pos_id = htole16(CORV_MCA_ID_SPOCK_CACHE);
+	pi_sim.connector_size = htole16(0x1000);
+	pi_sim.num_luns = 8;
+	pi_sim.num_puns = 7;
+	pi_sim.num_ldns = 16;
+	g_hw.pos_resp_len = CORV_POS_INFO_LEN_STD;
+	assert(corv_get_pos_info(&sc) == 0);
+	assert(!sc.sc_is_32bit_slot && sc.sc_nbus == 1 && sc.sc_ntargets == 8);
+	printf("[PASS] T18 (R14/F1): Truncated/invalid vs Rev 0x77 (luns=32,puns=30,0x0077) & Spock 18B verified\n");
 
 	/* ---- T19: NO_SYNC / NO_DISCONNECT flags & ADAPTER_REQ_SET_XFER_MODE ---- */
 	hw_reset_state();
@@ -972,6 +1020,133 @@ main(void)
 	assert(g_hw.done_count == 1 && xs.error == XS_DRIVER_STUFFUP);
 	printf("[PASS] T20: pmf corv_shutdown() drains I/O, disables BCR DMA/IRQ, and offlines HBA\n");
 
-	printf("ALL 21 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T21 (F1/F4): Separate vs Combined Mode + Dual-Bus ASSIGN bit 28 & Bus 1 ID ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_mca_id = CORV_MCA_ID_CORVETTE;
+	sc.sc_is_corvette = true;
+	sc.sc_hba_busy = true;
+	g_hw.pos_target_buf = pool.pos_buf.raw;
+	g_hw.auto_pos_scb_ok = true;
+	memset(&pi_sim, 0, sizeof(pi_sim));
+	pi_sim.pos_id = htole16(CORV_MCA_ID_CORVETTE);
+	pi_sim.pos_3a = 0xfc; /* Bus 0 ID 15 (lo=7, hi bit 4=1) */
+	pi_sim.pos_2 = CORV_POS2_ENABLE;
+	pi_sim.int_level = 14;
+	pi_sim.pos_4a = (6u << 3); /* Bus 1 ID 6 */
+	pi_sim.connector_size = htole16(0x0077);
+	pi_sim.num_luns = 32;
+	pi_sim.num_puns = 30;
+	pi_sim.num_ldns = 16;
+	pi_sim.pos_4b = CORV_POS4B_SEPARATE_BUS;
+	pi_sim.num_bus = htole16(1);
+	g_hw.pos_resp_data = (const uint8_t *)&pi_sim;
+	g_hw.pos_resp_len = sizeof(pi_sim);
+	assert(corv_get_pos_info(&sc) == 0);
+	assert(sc.sc_is_32bit_slot && sc.sc_separate_bus && sc.sc_nbus == 2 &&
+	    sc.sc_ntargets == 16 && sc.sc_adapter_id[0] == 15 &&
+	    sc.sc_adapter_id[1] == 6);
+	sc.sc_hba_busy = false;
+	g_hw.auto_imm_ack = true;
+
+	/* Bus 1 own ID (6) rejected with XS_SELTIMEOUT; target 7 allowed on Bus 1 with bit 28 set */
+	struct scsipi_periph p_bus1_self = { .periph_target = 6, .periph_lun = 0 };
+	struct scsipi_periph p_bus1_t7 = { .periph_target = 7, .periph_lun = 2 };
+	struct scsipi_xfer xs_b1 = xs;
+	xs_b1.xs_periph = &p_bus1_self;
+	xs_b1.error = 0;
+	corv_scsipi_request(&sc.sc_chan[1], ADAPTER_REQ_RUN_XFER, &xs_b1);
+	assert(xs_b1.error == XS_SELTIMEOUT && g_hw.assign_set_count == 0);
+
+	xs_b1.xs_periph = &p_bus1_t7;
+	xs_b1.error = 0;
+	corv_scsipi_request(&sc.sc_chan[1], ADAPTER_REQ_RUN_XFER, &xs_b1);
+	assert(g_hw.assign_set_count == 1);
+	assert((g_hw.last_assign_cir & 0x10000000u) == 0x10000000u); /* Bit 28 = Bus 1 */
+	assert(((g_hw.last_assign_cir >> 20) & 7u) == 7u);
+	assert(((g_hw.last_assign_cir >> 24) & 7u) == 2u);
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+
+	/* Combined Mode (pos_4b = 0x00) -> 1 channel, 8 targets, bit 27 NOT set */
+	sc.sc_hba_busy = true;
+	pi_sim.pos_3a = 0xec; /* Bus 0 ID 7 */
+	pi_sim.pos_4b = 0x00;
+	assert(corv_get_pos_info(&sc) == 0);
+	assert(!sc.sc_separate_bus && sc.sc_nbus == 1 && sc.sc_ntargets == 8 &&
+	    sc.sc_adapter_id[0] == 7 && sc.sc_adapter_id[1] == 7);
+	sc.sc_hba_busy = false;
+	printf("[PASS] T21 (F1/F4): Separate Mode (2 ch, 16 tgt, Bus 1 bit 28, id=15/6) & Combined Mode (1 ch, 8 tgt)\n");
+
+	/* ---- T22 (F2): Corvette LRU eviction while another LDN is actively busy ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	g_hw.auto_imm_ack = true;
+	/* Start an active I/O on LDN 0 (target 4) */
+	xs.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(sc.sc_ldn[0].ldn_busy && sc.sc_active_count == 1);
+	/* Fill remaining 14 LDNs (1..14) and evict an idle LRU LDN while LDN 0 stays busy */
+	mutex_enter(&sc.sc_lock);
+	for (int d = 0; d < 16; d++) {
+		int t = (d % 6);
+		int l = 1 + (d / 6);
+		int ldn = corv_alloc_ldn(&sc, 0, t, l);
+		assert(ldn >= 1 && ldn < CORV_LDN_MAX);
+		sc.sc_ldn[ldn].ldn_reserved = false;
+	}
+	mutex_exit(&sc.sc_lock);
+	assert(sc.sc_ldn[0].ldn_busy && g_hw.assign_remove_count == 0 &&
+	    g_hw.assign_set_count == 17);
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	printf("[PASS] T22 (F2): Corvette LRU eviction overwrites idle LDN directly under active load (0 REMOVE_ALL)\n");
+
+	/* ---- T23 (F5): Corvette IM_ABORT racing queued SCB_OK completes in 1 IRQ (no 2s reset) ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	g_hw.auto_imm_ack = true;
+	xs.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	sc.sc_ccbs[0].ccb_flags |= CORV_CCB_ABORTING;
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.error == XS_NOERROR && !sc.sc_ldn[0].ldn_busy);
+	assert(!sc.sc_ldn[0].ldn_abort_ack_pending && !sc.sc_ccbs[0].ccb_armed);
+	assert(sc.sc_reset_gen == 0);
+	/* LDN 0 is immediately reusable with zero waiting for a nonexistent 0xA0 */
+	mutex_enter(&sc.sc_lock);
+	int immediate_reuse = corv_alloc_ldn(&sc, 0, 4, 0);
+	assert(immediate_reuse == 0);
+	sc.sc_ldn[0].ldn_reserved = false;
+	mutex_exit(&sc.sc_lock);
+	printf("[PASS] T23 (F5): Corvette IM_ABORT racing SCB_OK releases LDN in 1 IRQ without spurious reset\n");
+
+	/* ---- T24 (F6): HW Reset 0x3F accepted with warning; odd CDB rejected on Corvette ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	g_hw.reset_bus_fault_3f = true;
+	mutex_enter(&sc.sc_lock);
+	assert(corv_hw_reset_raw(&sc) == 0);
+	assert(g_hw.bcr == CORV_BCR_ENABLE_DMA);
+	/* 0x30 must STILL be rejected for non-reset HBA polls (e.g. IMM_OK) */
+	hw_push_isr(0x3f);
+	assert(corv_poll_hba(&sc, 100, CORV_ISR_IMM_OK) == EIO);
+	mutex_exit(&sc.sc_lock);
+
+	/* Odd CDB length (7B) rejected with XS_DRIVER_STUFFUP on Corvette */
+	struct scsipi_xfer xs_odd = xs;
+	xs_odd.cmdlen = 7;
+	xs_odd.error = 0;
+	g_hw.done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_odd);
+	assert(g_hw.done_count == 1 && xs_odd.error == XS_DRIVER_STUFFUP &&
+	    g_hw.assign_set_count == 0);
+	printf("[PASS] T24 (F6): HW Reset 0x3F accepted (non-reset 0x3F rejected); odd CDB rejected cleanly\n");
+
+	printf("ALL 25 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

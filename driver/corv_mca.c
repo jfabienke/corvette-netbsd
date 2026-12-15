@@ -35,8 +35,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 
 #include <dev/mca/corvreg.h>
 
-#define CORV_MAX_BUS		1	/* Single channel until ch-1 verified */
-#define CORV_MAX_SG		32	/* >= 17 segs for unaligned 64KB MAXPHYS */
+#define CORV_MAX_BUS		2	/* Bus 0 (Internal) + Bus 1 (External) */
+#define CORV_MAX_SG		17	/* Rev 0x77 hard limit (<= 0x88 bytes) */
 #define CORV_MAX_XFER		(64 * 1024)
 #define CORV_CMD_TIMEOUT_US	500000
 #define CORV_ABORT_TIMEOUT_MS	2000
@@ -99,13 +99,14 @@ struct corv_softc {
 	uint16_t		 sc_mca_id;
 	bool			 sc_is_corvette;
 	bool			 sc_is_32bit_slot;
+	bool			 sc_separate_bus; /* POS4B bit 3: Separate/16-ID */
 	bool			 sc_nosync;	/* Force CORV_CMD_NO_SYNC */
 	bool			 sc_nodiscon;	/* Force CORV_CMD_NO_DISCONNECT */
 	bool			 sc_debug;	/* Verbose POS/TSB logging */
-	uint16_t		 sc_target_nosync; /* Per-target sync-off mask */
+	uint16_t		 sc_target_nosync[CORV_MAX_BUS];
 	int			 sc_nbus;
 	int			 sc_ntargets;
-	int			 sc_adapter_id;
+	int			 sc_adapter_id[CORV_MAX_BUS];
 	int			 sc_irq;
 #ifdef _KERNEL
 	struct sysctllog	*sc_clog;
@@ -255,6 +256,13 @@ corv_poll_hba(struct corv_softc *sc, int timeout_us, uint8_t expected_event)
 			sc->sc_hba_done = false;
 			if (ev == expected_event)
 				return 0;
+			if (expected_event == CORV_ISR_RESET_OK &&
+			    ev == CORV_ISR_BUS_FAULT) {
+				aprint_error_dev(sc->sc_dev,
+				    "POST completed with SCSI bus/termination "
+				    "fault (ISR 0x3F); continuing\n");
+				return 0;
+			}
 			if (expected_event == CORV_ISR_SCB_OK &&
 			    ev == CORV_ISR_SCB_RETRY)
 				return 0;
@@ -266,9 +274,9 @@ corv_poll_hba(struct corv_softc *sc, int timeout_us, uint8_t expected_event)
 }
 
 /*
- * Perform low-level hardware reset and drain the post-reset 0x0F interrupt.
- * Leaves DMA enabled and host interrupts masked on success; on failure,
- * disables DMA and interrupts before returning non-zero.
+ * Perform low-level hardware reset and drain the post-reset 0x0F (or 0x3F
+ * bus-fault warning) interrupt. Leaves DMA enabled and host interrupts masked
+ * on success; on failure, disables DMA and interrupts before returning.
  */
 static int
 corv_hw_reset_raw(struct corv_softc *sc)
@@ -281,7 +289,7 @@ corv_hw_reset_raw(struct corv_softc *sc)
 
 	err = corv_wait_not_busy(sc, CORV_CMD_TIMEOUT_US);
 	if (err == 0)
-		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, 0x00);
+		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_RESET_OK);
 
 	if (err != 0)
 		corv_write_1(sc, CORV_REG_BCR, 0);
@@ -439,15 +447,29 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 	if (isolated_offline) {
 		sc->sc_offline = true;
 	} else {
-		/* 3. Clear default LDNs (0..14); take offline if any fails */
-		for (i = 0; i < CORV_LDN_MAX; i++) {
-			if (corv_assign_ldn(sc, i, 0, 0, 0,
+		/*
+		 * 3. Clear default LDNs (0..14); take offline if it fails.
+		 *    On Corvette Rev 0x77, Bit 23 = 1 is a single global
+		 *    REMOVE ALL (0..14); on Spock it removes one LDN at a time.
+		 */
+		if (sc->sc_is_corvette) {
+			if (corv_assign_ldn(sc, 0, 0, 0, 0,
 			    CORV_ASSIGN_REMOVE) != 0) {
 				aprint_error_dev(sc->sc_dev,
-				    "post-reset REMOVE_LDN %d failed; taking "
-				    "adapter offline\n", i);
+				    "post-reset REMOVE_ALL LDNs failed; taking "
+				    "adapter offline\n");
 				remove_failed = true;
-				break;
+			}
+		} else {
+			for (i = 0; i < CORV_LDN_MAX; i++) {
+				if (corv_assign_ldn(sc, i, 0, 0, 0,
+				    CORV_ASSIGN_REMOVE) != 0) {
+					aprint_error_dev(sc->sc_dev,
+					    "post-reset REMOVE_LDN %d failed; "
+					    "taking adapter offline\n", i);
+					remove_failed = true;
+					break;
+				}
 			}
 		}
 
@@ -546,10 +568,18 @@ corv_get_pos_info(struct corv_softc *sc)
 		return EIO;
 	}
 
+	/*
+	 * Validate GET_POS_INFO header against sentinel 0xFF and known ranges:
+	 *  - Corvette Rev 0x77 returns num_luns=32 (0x20), num_puns=30 (0x1E),
+	 *    num_ldns=16 (0x10), connector_size=0x0077 (32-bit) / 0x1077
+	 *    (16-bit), and num_bus=0x0001 (Move Mode capability word).
+	 *  - Spock (0x8EFF/0x8EFE) returns an 18-byte header with num_luns<=8,
+	 *    num_puns=7..8, num_ldns<=16 (pos_4b remains 0xFF).
+	 */
 	header_ok = (pi->pos_2 != 0xff && (pi->pos_2 & CORV_POS2_ENABLE) != 0 &&
 	    conn != 0xffff &&
-	    pi->num_luns > 0 && pi->num_luns <= 8 &&
-	    pi->num_puns >= 7 && pi->num_puns <= 16 &&
+	    pi->num_luns > 0 && pi->num_luns <= 32 &&
+	    pi->num_puns >= 7 && pi->num_puns <= 30 &&
 	    pi->num_ldns > 0 && pi->num_ldns <= (CORV_LDN_MAX + 1));
 
 	if (header_ok && (conn & 0xf000) == 0) {
@@ -566,32 +596,43 @@ corv_get_pos_info(struct corv_softc *sc)
 		sc->sc_irq = pi->int_level;
 	if (sc->sc_is_corvette) {
 		/*
-		 * Extended POS4B bit 3 indicates Separate Bus / Wide mode.
-		 * Expose only a single channel until channel-1 addressing is
-		 * verified on real dual-bus hardware so channel 1 can never
-		 * alias targets on channel 0.
+		 * Extended config byte +0x12 (pos_4b) bit 3 selects Separate
+		 * Dual-Bus / 16-ID mode vs. Combined / 8-ID legacy mode.
+		 * Require pos_4b != 0xFF before trusting extended fields.
 		 */
-		if (pi->pos_4b != 0xff && (pi->pos_4b & CORV_POS4B_SEPARATE_BUS)) {
+		if (pi->pos_4b != 0xff &&
+		    (pi->pos_4b & CORV_POS4B_SEPARATE_BUS)) {
+			sc->sc_separate_bus = true;
 			sc->sc_ntargets = 16;
-			if (le16toh(pi->num_bus) != 0xffff &&
-			    le16toh(pi->num_bus) > 1)
-				aprint_normal_dev(sc->sc_dev,
-				    "separate bus mode detected; exposing "
-				    "channel 0 only until channel-1 routing "
-				    "is verified\n");
+			sc->sc_nbus = 2;
+			sc->sc_adapter_id[0] =
+			    ((pi->pos_3a & CORV_POS3_ID_LO_MASK) >>
+			    CORV_POS3_ID_LO_SHIFT) |
+			    ((pi->pos_3a & CORV_POS3_ID_HI_BIT) >> 1);
+			sc->sc_adapter_id[1] = (pi->pos_4a != 0xff) ?
+			    ((pi->pos_4a & CORV_POS4_ID_MASK) >>
+			    CORV_POS4_ID_SHIFT) : sc->sc_adapter_id[0];
 		} else {
-			sc->sc_ntargets = (pi->num_puns == 16) ? 16 : 8;
+			sc->sc_separate_bus = false;
+			sc->sc_ntargets = 8;
+			sc->sc_nbus = 1;
+			if (pi->pos_4b != 0xff) {
+				sc->sc_adapter_id[0] =
+				    (pi->pos_3a & CORV_POS3_ID_LO_MASK) >>
+				    CORV_POS3_ID_LO_SHIFT;
+				sc->sc_adapter_id[1] = sc->sc_adapter_id[0];
+			}
 		}
-		sc->sc_nbus = 1;
 	}
 
 	if (sc->sc_debug) {
 		aprint_normal_dev(sc->sc_dev,
 		    "GET_POS_INFO: id=0x%04x irq=%u pos4b=0x%02x puns=%u luns=%u "
-		    "ldns=%u buses=%u conn=%u-bit\n",
+		    "ldns=%u cap=0x%04x conn=0x%04x (%u-bit) bus=%d id=%d/%d\n",
 		    pos_id, pi->int_level, pi->pos_4b, pi->num_puns,
-		    pi->num_luns, pi->num_ldns, le16toh(pi->num_bus),
-		    sc->sc_is_32bit_slot ? 32 : 16);
+		    pi->num_luns, pi->num_ldns, le16toh(pi->num_bus), conn,
+		    sc->sc_is_32bit_slot ? 32 : 16, sc->sc_nbus,
+		    sc->sc_adapter_id[0], sc->sc_adapter_id[1]);
 	}
 	return 0;
 }
@@ -608,13 +649,14 @@ corv_get_pos_info(struct corv_softc *sc)
  *   ETIMEDOUT - Submitted command timed out without completion (indeterminate
  *               mapping state; caller must reset HBA before any further ASSIGN)
  *
- * Bit layout (IBM SCB spec / Linux ibmmca.c):
+ * Bit layout (IBM SCB spec / Corvette Rev 0x77):
  *   bits 15:0  = 0x040E (IM_ASSIGN_IMM_CMD)
  *   bits 19:16 = ldn (0..14)
  *   bits 22:20 = pun[2:0]
- *   bit  23    = operation (0 = SET_LDN, 1 = REMOVE_LDN)
+ *   bit  23    = operation (0 = SET_LDN, 1 = REMOVE_ALL on Corvette / REMOVE on Spock)
  *   bits 26:24 = lun[2:0]
- *   bit  27    = pun[3] (Corvette / IBM_SCSI2_FW wide target bit 3)
+ *   bit  27    = pun[3] (Corvette Separate/16-ID wide target bit 3)
+ *   bit  28    = bus (Corvette: 0 = Bus 0 Internal, 1 = Bus 1 External)
  */
 static int
 corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
@@ -623,16 +665,18 @@ corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
 	uint32_t imm;
 	int err = EBUSY, retr;
 
-	KASSERT(bus == 0);
-	(void)bus;
+	KASSERT(bus >= 0 && bus < CORV_MAX_BUS);
 
 	imm = CORV_IMM_ASSIGN;
 	imm |= ((uint32_t)(ldn & 0x0f) << 16);
 	imm |= ((uint32_t)(target & 0x07) << 20);
 	imm |= ((uint32_t)(op & 0x01) << 23);
 	imm |= ((uint32_t)(lun & 0x07) << 24);
-	if (sc->sc_is_corvette)
-		imm |= ((uint32_t)(target & 0x08) << 24);
+	if (sc->sc_is_corvette) {
+		if (sc->sc_separate_bus)
+			imm |= ((uint32_t)(target & 0x08) << 24);
+		imm |= ((uint32_t)(bus & 0x01) << 28);
+	}
 
 	for (retr = 0; retr < 3; retr++) {
 		err = corv_issue_cmd(sc, imm,
@@ -718,8 +762,15 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 	sc->sc_hba_busy = true;
 	sc->sc_ldn[lru_idx].ldn_reserved = true;
 
-	/* Evict prior mapping before reassigning */
-	if (sc->sc_ldn[lru_idx].ldn_mapped) {
+	/*
+	 * Evict prior mapping before reassigning:
+	 *  - On Corvette (0x8EFC), Bit 23 is global REMOVE ALL (0..14) and
+	 *    fails with 0xCF if any LDN is active; directly overwrite the idle
+	 *    LRU LDN with CORV_ASSIGN_SET instead.
+	 *  - On Spock (0x8EFF/0x8EFE), issue single-LDN CORV_ASSIGN_REMOVE
+	 *    before CORV_ASSIGN_SET.
+	 */
+	if (sc->sc_ldn[lru_idx].ldn_mapped && !sc->sc_is_corvette) {
 		err = corv_assign_ldn(sc, lru_idx, 0, 0, 0, CORV_ASSIGN_REMOVE);
 		if (err != 0) {
 			if (err == ETIMEDOUT && sc->sc_reset_gen == gen &&
@@ -869,21 +920,25 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 		sc->sc_irq = 11;
 
 	if (sc->sc_is_corvette && ma->ma_pos[6] != 0) {
-		sc->sc_adapter_id = 7;
+		sc->sc_adapter_id[0] = 7;
 	} else {
-		sc->sc_adapter_id = (ma->ma_pos[3] & CORV_POS3_ID_LO_MASK) >>
+		sc->sc_adapter_id[0] = (ma->ma_pos[3] & CORV_POS3_ID_LO_MASK) >>
 		    CORV_POS3_ID_LO_SHIFT;
 		if (sc->sc_is_corvette)
-			sc->sc_adapter_id |=
+			sc->sc_adapter_id[0] |=
 			    (ma->ma_pos[3] & CORV_POS3_ID_HI_BIT) >> 1;
 	}
+	sc->sc_adapter_id[1] = sc->sc_is_corvette ?
+	    ((ma->ma_pos[4] & CORV_POS4_ID_MASK) >> CORV_POS4_ID_SHIFT) :
+	    sc->sc_adapter_id[0];
 
-	sc->sc_ntargets = sc->sc_is_corvette ? 16 : 8;
+	sc->sc_separate_bus = false;
+	sc->sc_ntargets = 8;
 	sc->sc_nbus = 1;
 
 	aprint_normal(" slot %d iobase 0x%lx irq %d scsi-id %d: IBM %s\n",
 	    ma->ma_slot + 1, (unsigned long)iobase, sc->sc_irq,
-	    sc->sc_adapter_id,
+	    sc->sc_adapter_id[0],
 	    sc->sc_is_corvette ? "SCSI-2 Fast/Wide (Corvette)" :
 	    "SCSI Adapter (Spock)");
 
@@ -991,13 +1046,25 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	}
 
 	/* Clear default firmware LDN mappings (0..14) before dynamic use */
-	for (i = 0; i < CORV_LDN_MAX; i++) {
-		err = corv_assign_ldn(sc, i, 0, 0, 0, CORV_ASSIGN_REMOVE);
+	if (sc->sc_is_corvette) {
+		err = corv_assign_ldn(sc, 0, 0, 0, 0, CORV_ASSIGN_REMOVE);
 		if (err != 0) {
 			aprint_error_dev(self,
-			    "failed to clear default LDN %d (%d)\n", i, err);
+			    "failed to clear default LDNs (%d)\n", err);
 			sc->sc_hba_busy = false;
 			goto fail;
+		}
+	} else {
+		for (i = 0; i < CORV_LDN_MAX; i++) {
+			err = corv_assign_ldn(sc, i, 0, 0, 0,
+			    CORV_ASSIGN_REMOVE);
+			if (err != 0) {
+				aprint_error_dev(self,
+				    "failed to clear default LDN %d (%d)\n",
+				    i, err);
+				sc->sc_hba_busy = false;
+				goto fail;
+			}
 		}
 	}
 	sc->sc_hba_busy = false;
@@ -1025,7 +1092,7 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	corv_sysctl_setup(sc);
 #endif
 
-	/* Wire up scsipi(9) adapter & single verified channel */
+	/* Wire up scsipi(9) adapter & channels (1 in Combined, 2 in Separate) */
 	sc->sc_adapter.adapt_dev = self;
 	sc->sc_adapter.adapt_nchannels = sc->sc_nbus;
 	sc->sc_adapter.adapt_openings = CORV_LDN_MAX;
@@ -1040,7 +1107,7 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 		chan->chan_channel = i;
 		chan->chan_ntargets = sc->sc_ntargets;
 		chan->chan_nluns = 8;
-		chan->chan_id = sc->sc_adapter_id;
+		chan->chan_id = sc->sc_adapter_id[i];
 		config_found(self, chan, scsiprint, CFARGS_NONE);
 	}
 	return;
@@ -1093,16 +1160,25 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 		xs = arg;
 		periph = xs->xs_periph;
 
-		/* Reject unsupported CDB lengths (SCB holds at most 12 bytes) */
+		/*
+		 * Reject unsupported CDB lengths: Long SCB holds at most 12
+		 * bytes, and Corvette Rev 0x77 copies cdb_len >> 1 16-bit
+		 * words (truncating odd lengths; standard SCSI CDBs are 6/10/12).
+		 */
 		if (xs->cmdlen <= 0 ||
-		    xs->cmdlen > (int)sizeof(scb->scb_u2.cdb)) {
+		    xs->cmdlen > (int)sizeof(scb->scb_u2.cdb) ||
+		    (sc->sc_is_corvette && (xs->cmdlen & 1) != 0)) {
 			xs->error = XS_DRIVER_STUFFUP;
 			scsipi_done(xs);
 			return;
 		}
 
+		KASSERT(chan->chan_channel >= 0 &&
+		    chan->chan_channel < CORV_MAX_BUS);
+
 		/* Never attempt to ASSIGN or select the HBA's own SCSI ID */
-		if (periph->periph_target == sc->sc_adapter_id) {
+		if (periph->periph_target ==
+		    sc->sc_adapter_id[chan->chan_channel]) {
 			xs->error = XS_SELTIMEOUT;
 			scsipi_done(xs);
 			return;
@@ -1183,7 +1259,8 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 
 		uint16_t cmd = CORV_CMD_OTHER_SCSI;
 		if (sc->sc_nosync ||
-		    (sc->sc_target_nosync & (1U << periph->periph_target)))
+		    (sc->sc_target_nosync[chan->chan_channel] &
+		     (1U << periph->periph_target)))
 			cmd |= CORV_CMD_NO_SYNC;
 		if (sc->sc_nodiscon)
 			cmd |= CORV_CMD_NO_DISCONNECT;
@@ -1346,19 +1423,21 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 
 	case ADAPTER_REQ_SET_XFER_MODE: {
 		struct scsipi_xfer_mode *xm = arg;
+		int bus = chan->chan_channel;
 
-		if (xm == NULL || xm->xm_target < 0 ||
-		    xm->xm_target >= sc->sc_ntargets)
+		if (xm == NULL || bus < 0 || bus >= CORV_MAX_BUS ||
+		    xm->xm_target < 0 || xm->xm_target >= sc->sc_ntargets)
 			break;
 
 		mutex_enter(&sc->sc_lock);
 		if (sc->sc_nosync || !(xm->xm_mode & PERIPH_CAP_SYNC)) {
-			sc->sc_target_nosync |= (uint16_t)(1U << xm->xm_target);
+			sc->sc_target_nosync[bus] |=
+			    (uint16_t)(1U << xm->xm_target);
 			xm->xm_mode &= ~PERIPH_CAP_SYNC;
 			xm->xm_period = 0;
 			xm->xm_offset = 0;
 		} else {
-			sc->sc_target_nosync &=
+			sc->sc_target_nosync[bus] &=
 			    (uint16_t)~(1U << xm->xm_target);
 		}
 		if (!sc->sc_is_corvette)
@@ -1440,9 +1519,13 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	 * - Non-aborting target LDNs only ever execute SCBs; ignore stray
 	 *   or late IMM_OK (0xA0) without disturbing the active SCB.
 	 * - Aborting LDNs accept IMM_OK (abort acknowledged) or SCB_OK/RETRY
-	 *   (original SCB finished right before ABORT, so hold LDN under a
-	 *   bounded timer until the delayed ABORT ack arrives). Any error
-	 *   event during ABORT fails abort recovery and escalates to reset.
+	 *   (original SCB finished right before ABORT):
+	 *     * Corvette Rev 0x77 silently drops IM_ABORT when a completion is
+	 *       already in the ISR/FIFO, so no second 0xA0 will ever arrive —
+	 *       complete cleanly and release the LDN immediately.
+	 *     * Spock (0x8EFF/0x8EFE) delivers a delayed 0xA0 after the SCB
+	 *       completion, so hold the LDN under a bounded recovery timer.
+	 *   Any error event during ABORT fails abort recovery and resets HBA.
 	 */
 	if (!was_aborting) {
 		if (event == CORV_ISR_IMM_OK)
@@ -1452,7 +1535,8 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 			abort_succeeded = true;
 		} else if (event == CORV_ISR_SCB_OK ||
 		    event == CORV_ISR_SCB_RETRY) {
-			sc->sc_ldn[ldn].ldn_abort_ack_pending = true;
+			if (!sc->sc_is_corvette)
+				sc->sc_ldn[ldn].ldn_abort_ack_pending = true;
 		} else {
 			aprint_error_dev(sc->sc_dev,
 			    "abort failed on ldn %u (evt=0x%02x); escalating "
