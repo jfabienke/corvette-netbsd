@@ -127,13 +127,29 @@ echo "==> Staging ${CORV_KERNEL} kernel into $STAGE/netbsd..."
 rm -f "$STAGE/netbsd"
 cp "$KERNEL" "$STAGE/netbsd"
 
+CORVSTAT_BIN=""
+if [ -x "$TOOLS/bin/i486--netbsdelf-gcc" ] && [ -f "$ROOT/tools/corvstat/corvstat.c" ]; then
+    echo "==> Cross-compiling standalone NetBSD/i386 corvstat(8) monitor..."
+    CORVSTAT_BIN="$ROOT/build/corvstat-i386"
+    "$TOOLS/bin/i486--netbsdelf-gcc" -O2 -Wall -Wextra -Werror \
+        -static -nostdlib -fno-builtin -DCORV_STANDALONE_I386 \
+        -I"$ROOT/driver" -e _start \
+        "$ROOT/tools/corvstat/corvstat.c" -o "$CORVSTAT_BIN"
+    if [ -x "$TOOLS/bin/i486--netbsdelf-strip" ]; then
+        "$TOOLS/bin/i486--netbsdelf-strip" -s "$CORVSTAT_BIN"
+    fi
+    mkdir -p "$STAGE/usr/sbin" "$STAGE/usr/local/bin"
+    install -m 0755 "$CORVSTAT_BIN" "$STAGE/usr/sbin/corvstat"
+    install -m 0755 "$CORVSTAT_BIN" "$STAGE/usr/local/bin/corvstat"
+fi
+
 echo "==> Packaging bootable ISO with nbmakefs..."
 rm -f "$OUT"
 "$MAKEFS" -t cd9660 \
     -o "rockridge,bootimage=i386;${BOOTXX},no-emul-boot" \
     "$OUT" "$STAGE"
 
-echo "==> Verifying packaged ISO /netbsd and /boot byte-for-byte..."
+echo "==> Verifying packaged ISO /netbsd, /boot, and /usr/sbin/corvstat byte-for-byte..."
 if command -v bsdtar >/dev/null 2>&1; then
     if ! bsdtar -xOf "$OUT" netbsd | cmp -s - "$KERNEL"; then
         echo "Error: packaged ISO /netbsd does not match $KERNEL!" >&2
@@ -143,6 +159,10 @@ if command -v bsdtar >/dev/null 2>&1; then
         echo "Error: packaged ISO /boot does not match $BOOT_SRC!" >&2
         exit 1
     fi
+    if [ -n "$CORVSTAT_BIN" ] && ! bsdtar -xOf "$OUT" usr/sbin/corvstat | cmp -s - "$CORVSTAT_BIN"; then
+        echo "Error: packaged ISO /usr/sbin/corvstat does not match $CORVSTAT_BIN!" >&2
+        exit 1
+    fi
 elif command -v isoinfo >/dev/null 2>&1; then
     if ! isoinfo -R -i "$OUT" -x /netbsd | cmp -s - "$KERNEL"; then
         echo "Error: packaged ISO /netbsd does not match $KERNEL!" >&2
@@ -150,6 +170,10 @@ elif command -v isoinfo >/dev/null 2>&1; then
     fi
     if ! isoinfo -R -i "$OUT" -x /boot | cmp -s - "$BOOT_SRC"; then
         echo "Error: packaged ISO /boot does not match $BOOT_SRC!" >&2
+        exit 1
+    fi
+    if [ -n "$CORVSTAT_BIN" ] && ! isoinfo -R -i "$OUT" -x /usr/sbin/corvstat | cmp -s - "$CORVSTAT_BIN"; then
+        echo "Error: packaged ISO /usr/sbin/corvstat does not match $CORVSTAT_BIN!" >&2
         exit 1
     fi
 else

@@ -62,8 +62,9 @@ Test media, diagnostic facilities and technical documentation are provided to ma
 1. **Boot Read-Only First (Zero Risk to Existing Disks)**:
    - Build (or request via [GitHub Issues](https://github.com/jfabienke/corvette-netbsd/issues)) a single-disk **1.44 MB** (`./harness/stage3-release/build-test-floppy.sh`) or **2.88 MB ED** (`FLOPPY_KB=2880 ./harness/stage3-release/build-test-floppy.sh`, retains full DDB symbols) boot floppy or bootable CD-ROM ISO (`./harness/stage3-release/build-test-iso.sh`). All media include the patched NetBSD `/boot` (`INT 15h AH=0xC7` fix).
    - Disconnect irreplaceable disks or hardware write-protect target media. On **PS/2 Model 95**, select the boot menu entry with **`userconf disable fdc`** (avoids the NetBSD ISA `fdc0` level-triggered IRQ 6 probe hang) or **`Serial com0 9600`** for null-modem logging.
-2. **Collect One-Shot Telemetry**:
+2. **Collect Live or One-Shot Telemetry**:
    ```sh
+   corvstat -a          # live 80x24 console dashboard (or corvstat -1 -a for snapshot)
    dmesg | grep -E 'mca0|corv0|scsibus|sd|cd|st'
    sysctl hw.corv0
    vmstat -e | grep corv0
@@ -71,8 +72,8 @@ Test media, diagnostic facilities and technical documentation are provided to ma
    ```
 3. **Writable Qualification (Disposable / Sacrificial Media Only)**:
    - Only after clean read-only verification — and **strictly on a spare disk or disposable ZuluSCSI SD clone** — test `newfs`, large file copies + `sha256`, clean `halt`, cold power-cycle, and forced read-only `fsck_ffs -fn`.
-   - *ZuluSCSI RP2040 tip*: If an RP2040 target stalls during `10 MB/s` Fast synchronous writes (`dev_err=0x01 cmd_err=0x24`), run `sysctl -w hw.corv0.nosync=1` to clear Corvette's cached SDTR state live from NetBSD without editing `zuluscsi.ini`.
-4. **Report Results**: Open an issue on [**`jfabienke/corvette-netbsd` Issues**](https://github.com/jfabienke/corvette-netbsd/issues) with your PS/2 model, CPU/RAM complex, Corvette FRU & firmware revision, `@8EFC.ADF` bus mode (`Separate` vs `Combined`), attached SCSI targets, and serial log or screen photos.
+   - *ZuluSCSI RP2040 tip*: If an RP2040 target stalls during `10 MB/s` Fast synchronous writes (`dev_err=0x01 cmd_err=0x24`), press `s` inside `corvstat` or run `sysctl -w hw.corv0.nosync=1` to clear Corvette's cached SDTR state live from NetBSD without editing `zuluscsi.ini`.
+4. **Report Results**: Open an issue on [**`jfabienke/corvette-netbsd` Issues**](https://github.com/jfabienke/corvette-netbsd/issues) with your PS/2 model, CPU/RAM complex, Corvette FRU & firmware revision, `@8EFC.ADF` bus mode (`Separate` vs `Combined`), attached SCSI targets, and `corvstat -1 -a` / serial log or screen photos.
 
 ---
 
@@ -102,14 +103,14 @@ Dave W. Plummer independently brought up NetBSD 11.1 on a physical 64 MiB IBM PS
 | **Device & CDB Support** | 512-byte fixed disks only (hides CD-ROMs/removable media; blocks `MODE SELECT` & `SCIOCCOMMAND`) | Full `scsipi(9)` CDB pass-through (`sd`, `cd`, `st`, `ss`, `scsictl`) with 1/2/3-byte write erratum serialization |
 | **Sync Quirk Control** | Requires offline `zuluscsi.ini` `MaxSyncSpeed = 0` edit | Live NetBSD control via `sysctl hw.corv0.nosync=1` (`0x0040` + `0x040C` SDTR cache clear) & `cf_flags` |
 | **Timeout Recovery** | Quarantines adapter offline until power-off (`dead = true`, `BCR = 0`) | 4-tier escalation (`ABORT` → Device Reset → Soft Reset → HW Reset → `POS2` isolation) |
-| **Telemetry & Audit** | Error hex dump on failure | 9 `evcnt(9)` counters, VPD1/rev decode, `SCB 0x07` TSB readback, `SCB 0x2A` live `ldn_audit`, `pmf` shutdown |
+| **Telemetry & Audit** | Error hex dump on failure | `corvstat(8)` live 80×24 console monitor, `hw.corv0.telemetry`, 9 `evcnt(9)` counters, VPD1/rev decode, `SCB 0x07` TSB readback, `SCB 0x2A` live `ldn_audit`, `pmf` shutdown |
 
 ### 1. Self-Contained Host Regression Suites (`./harness/unit-test/run-tests.sh`)
 
-Compiles and executes the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified **96/96 PASS** clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
+Compiles and executes the wire-protocol suite, the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code, and `tools/corvstat/corvstat.c` with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified **99/99 PASS** clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
 
 <p align="center">
-  <img src="docs/assets/console-host-tests.svg" alt="Green-on-black CRT console showing all 4 host test suites (96/96 tests) passing" width="100%">
+  <img src="docs/assets/console-host-tests.svg" alt="Green-on-black CRT console showing all 5 host test suites (99/99 checks) passing" width="100%">
 </p>
 
 <details>
@@ -117,25 +118,23 @@ Compiles and executes the wire-protocol suite and the **actual production** `dri
 
 ```text
 $ ./harness/unit-test/run-tests.sh
-==> [1/4] Wire-protocol & erratum suite (test_corv_protocol.c) [CC=cc]
+==> [1/5] Wire-protocol & erratum suite (test_corv_protocol.c) [CC=cc]
 ALL 13 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
-==> [2/4] Production NetBSD driver regression suite (driver/corv_mca.c) [CC=cc]
+==> [2/5] Production NetBSD driver regression suite (driver/corv_mca.c) [CC=cc]
 [PASS] T1..T24 (reset/DMA/abort/callout/LRU/POS2/R1-R14/F1-F6/cf_flags/PMF)
-[PASS] T25..T33 (Tiers 1-3: TSB/4-tier/nosync/sc_stats/VPD1/SCB-0x07/pacing/fw_timeout/ldn_audit)
-[PASS] T34..T37 (C1/H2/H3/M2: HBA timeouts, nosync/SET_XFER_MODE, CMD_FAIL abort, reset restore)
-[PASS] T38 (F7/F8/F10): Transient 0x3F->0x0F POST drain, Spock CMD_FAIL abort & F10 pacing->ASSIGN verified
-ALL 39 PRODUCTION DRIVER REGRESSION TESTS PASSED.
-==> [3/4] Production 86Box emulator regression suite (scsi_corvette.c) [CC=cc]
-[PASS] E1..E19 (H1-H2/R3-R16/F1-F6/dual-bus/FIFO/17-SG/CDB/Tiers 1-3)
-[PASS] E20..E22 (H4a-c: late CMD_RESET/SCB drop, 64-bit S/G & 16-bit DMA limits, EOI/0xF0/ASSIGN guards)
-[PASS] E23 (F7): Transient 0x3F -> 0x0F POST FIFO sequence verified across EOI
+[PASS] T25..T38 (Tiers 1-3, C1/H2/H3/M2, F7/F8/F10 POST 0x3F->0x0F & pacing->ASSIGN)
+[PASS] T39: corv_fill_telemetry_locked() 440B ABI, LRU ranks, sample invalidation & fault-TSB latch
+ALL 40 PRODUCTION DRIVER REGRESSION TESTS PASSED.
+==> [3/5] Production 86Box emulator regression suite (scsi_corvette.c) [CC=cc]
+[PASS] E1..E23 (H1-H4/R3-R16/F1-F7/dual-bus/FIFO/17-SG/CDB/Tiers 1-3/POST 0x3F->0x0F)
 ALL 23 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
-==> [4/4] Combined production driver <-> emulator integration suite [CC=cc]
-[PASS] I1..I18 (attach/64KB-17SG/Wide/erratum/RR/dual-bus/LRU/abort-race/Tiers 1-3)
-[PASS] I19..I20 (H2/H3a/H4a: post-HW-reset pacing/timeout restore, CHECK CONDITION & CMD_RESET races)
-[PASS] I21 (F7/F9): Transient 0x3F->0x0F POST recovery stays online + dual-bus R/W + LDN audit=0
-ALL 21 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
-==> ALL 4 HOST TEST SUITES PASSED.
+==> [4/5] Combined production driver <-> emulator integration suite [CC=cc]
+[PASS] I1..I21 (attach/64KB-17SG/Wide/erratum/RR/dual-bus/LRU/abort-race/Tiers 1-3/F7-F9)
+[PASS] I22: End-to-end corv_telemetry + corvstat 80x24 frame verified (dual-bus/17-SG/0x1C2A parity)
+ALL 22 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
+==> [5/5] corvstat(8) console monitor build & 80x24 layout check [CC=cc]
+[PASS] corvstat(8) compiled cleanly & verified <= 79x23 80-col console geometry
+==> ALL 5 HOST TEST SUITES PASSED.
 ```
 
 </details>
@@ -223,6 +222,43 @@ hw.corv0.ldn_audit = 0
 STAGE2_HARDENED_ACCEPTANCE_PASS
 CORV_DMESG_CLEAN_OK
 === STAGE 2 HARDENED ACCEPTANCE SUITE: ALL CHECKS PASSED ===
+```
+
+</details>
+
+### 4. Live 80×24 Console Telemetry Monitor ([`tools/corvstat/`](tools/corvstat/))
+
+Bundled onto the Stage 3 test ISO (`/usr/sbin/corvstat`, standalone 32 KB static NetBSD/i386 binary with zero shared-library dependencies), `corvstat(8)` polls the passive `hw.corvN.telemetry` snapshot to display live dual-bus `MB/s` and `IOPS`, active openings, 1–17 S/G descriptor counts, short-write erratum serializations, all nine `evcnt(9)` counters, the latched fault TSB, and the 15-slot `SCB 0x1C2A` hardware-vs-driver LDN parity matrix on an 80×24 VGA or serial console:
+
+<p align="center">
+  <img src="docs/assets/console-corvstat.svg" alt="Green-on-black CRT console showing corvstat(8) live dual-bus telemetry and 15-LDN hardware parity matrix" width="100%">
+</p>
+
+<details>
+<summary>Plain-text console transcript</summary>
+
+```text
+# /usr/sbin/corvstat -a
+corv0 [MCA 0x8efc Rev 0x077] slot 3 io 0x3540 irq 14 | ONLINE 32b Zero-Copy
+VPD: VPD1 IBM SCSI-2 F/W CORVETTE REV77 | Separate 2-Bus (IDs 7/7)
+Sysctl  : pacing=100%  fw_timo=45s  nosync=0  nodiscon=0  debug=1  gen=0
+------------------------------------------------------------------------------
+scsibus0 (Int):   3.4 MB/s    56 IOPS | R:   19.6 MiB  W:    6.3 MiB
+scsibus1 (Ext):   0.0 MB/s     0 IOPS | R:    5.0 MiB  W:    2.9 MiB
+Openings:  4/15 [####...........] | ShortW(<4B): 15  LRU: 97.3% (22 ev)
+S/G Segs: [1]:384  [2-4]:507  [5-12]:171  [13-16]:311  [17 MAX]:6
+Health  : retries=0  dma_err=0  scsi_parity=0  fw_timeouts=0
+Recovery: aborts=0   dev_rst=0  soft_rst=0     hw_rst=0
+Last TSB: ldn=6 evt=0x10 end=0x0000 dev=0x00 cmd=0x00 tr=0x0000 OK
+------------------------------------------------------------------------------
+15-LDN Matrix (bus:tgt.lun vs SCB 0x1C2A): audit=0 (100% HW/SW parity)
+ 0 b1:13.0  [810d OK ] |  5 b0:11.0* [800b OK ] |  a b1:06.0  [8106 OK ]
+ 1 b1:12.0  [810c OK ] |  6 b0:04.0* [8004 OK ] |  b b1:08.0  [8108 OK ]
+ 2 b1:14.0  [810e OK ] |  7 b1:04.0* [8104 OK ] |  c b1:10.0  [810a OK ]
+ 3 b1:15.0  [810f OK ] |  8 b1:04.1  [8114 OK ] |  d b1:09.0  [8109 OK ]
+ 4 b0:00.0* [8000 OK ] |  9 b1:05.0  [8105 OK ] |  e b1:11.0  [810b OK ]
+------------------------------------------------------------------------------
+Keys: [q]uit [a]udit-0x2A [s]ync-toggle [+/-]pacing [d]ebug [r]efresh
 ```
 
 </details>

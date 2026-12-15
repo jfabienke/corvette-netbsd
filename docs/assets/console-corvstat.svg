@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 497" width="100%" role="img" aria-label="Green-on-black CRT console showing corvstat(8) live dual-bus telemetry and 15-LDN hardware parity matrix">
+  <defs>
+    <linearGradient id="bezel-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b201d"/>
+      <stop offset="50%" stop-color="#121614"/>
+      <stop offset="100%" stop-color="#0b0e0c"/>
+    </linearGradient>
+    <radialGradient id="crt-phosphor-bg" cx="50%" cy="46%" r="68%">
+      <stop offset="0%" stop-color="#07160b"/>
+      <stop offset="68%" stop-color="#040c06"/>
+      <stop offset="100%" stop-color="#020503"/>
+    </radialGradient>
+    <linearGradient id="crt-sheen" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#b8ffd0" stop-opacity="0.035"/>
+      <stop offset="38%" stop-color="#b8ffd0" stop-opacity="0.008"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.16"/>
+    </linearGradient>
+    <pattern id="crt-scanlines" width="8" height="3" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="8" height="2" fill="#2aff68" fill-opacity="0.012"/>
+      <rect x="0" y="2" width="8" height="1" fill="#000000" fill-opacity="0.30"/>
+    </pattern>
+    <filter id="phosphor-bloom" x="-4%" y="-18%" width="108%" height="136%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="1.25" result="halo"/>
+      <feComponentTransfer in="halo" result="soft-halo">
+        <feFuncA type="linear" slope="0.40"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode in="soft-halo"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="led-glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="tube-clip">
+      <rect x="22" y="20" width="956" height="447" rx="13"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer CRT Monitor Housing -->
+  <rect x="1.5" y="1.5" width="997" height="494" rx="18" fill="url(#bezel-grad)" stroke="#2c352f" stroke-width="1.5"/>
+
+  <!-- Recessed Inner Bezel Lip -->
+  <rect x="19" y="17" width="962" height="453" rx="15" fill="#060807" stroke="#222a24" stroke-width="1.2"/>
+
+  <!-- P39 Green Phosphor Glass Tube -->
+  <g clip-path="url(#tube-clip)">
+    <rect x="22" y="20" width="956" height="447" fill="url(#crt-phosphor-bg)"/>
+    <g xml:space="preserve" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="13" filter="url(#phosphor-bloom)">
+      <text xml:space="preserve" x="44" y="57"><tspan fill="#9effb3" font-weight="700">#&#160;</tspan><tspan fill="#9effb3">/usr/sbin/corvstat&#160;-a</tspan></text>
+      <text xml:space="preserve" x="44" y="76"><tspan fill="#9effb3" font-weight="700">corv0</tspan><tspan fill="#52ff7e">&#160;[MCA&#160;0x8efc&#160;Rev&#160;0x077]&#160;slot&#160;3&#160;io&#160;0x3540&#160;irq&#160;14&#160;|&#160;</tspan><tspan fill="#9effb3" font-weight="700">ONLINE&#160;32b&#160;Zero-Copy</tspan></text>
+      <text xml:space="preserve" x="44" y="95"><tspan fill="#1fa845">VPD:&#160;</tspan><tspan fill="#29d857">VPD1&#160;IBM&#160;SCSI-2&#160;F/W&#160;CORVETTE&#160;REV77&#160;|&#160;Separate&#160;2-Bus&#160;(IDs&#160;7/7)</tspan></text>
+      <text xml:space="preserve" x="44" y="114"><tspan fill="#29d857">Sysctl&#160;&#160;:&#160;pacing=100%&#160;&#160;fw_timo=45s&#160;&#160;nosync=0&#160;&#160;nodiscon=0&#160;&#160;debug=1&#160;&#160;gen=0</tspan></text>
+      <text xml:space="preserve" x="44" y="133"><tspan fill="#1fa845">------------------------------------------------------------------------------</tspan></text>
+      <text xml:space="preserve" x="44" y="152"><tspan fill="#29d857">scsibus0&#160;(Int):</tspan><tspan fill="#9effb3" font-weight="700">&#160;&#160;&#160;3.4&#160;MB/s&#160;&#160;&#160;&#160;56&#160;IOPS&#160;</tspan><tspan fill="#29d857">|&#160;R:&#160;&#160;&#160;19.6&#160;MiB&#160;&#160;W:&#160;&#160;&#160;&#160;6.3&#160;MiB</tspan></text>
+      <text xml:space="preserve" x="44" y="171"><tspan fill="#29d857">scsibus1&#160;(Ext):</tspan><tspan fill="#9effb3" font-weight="700">&#160;&#160;&#160;0.0&#160;MB/s&#160;&#160;&#160;&#160;&#160;0&#160;IOPS&#160;</tspan><tspan fill="#29d857">|&#160;R:&#160;&#160;&#160;&#160;5.0&#160;MiB&#160;&#160;W:&#160;&#160;&#160;&#160;2.9&#160;MiB</tspan></text>
+      <text xml:space="preserve" x="44" y="190"><tspan fill="#52ff7e">Openings:&#160;</tspan><tspan fill="#29d857">&#160;4/15&#160;[####...........]&#160;|&#160;ShortW(&lt;4B):&#160;15&#160;&#160;LRU:&#160;97.3%&#160;(22&#160;ev)</tspan></text>
+      <text xml:space="preserve" x="44" y="209"><tspan fill="#52ff7e">S/G&#160;Segs:&#160;</tspan><tspan fill="#29d857">[1]:384&#160;&#160;[2-4]:507&#160;&#160;[5-12]:171&#160;&#160;[13-16]:311&#160;&#160;[17&#160;MAX]:6</tspan></text>
+      <text xml:space="preserve" x="44" y="228"><tspan fill="#29d857">Health&#160;&#160;:&#160;retries=0&#160;&#160;dma_err=0&#160;&#160;scsi_parity=0&#160;&#160;fw_timeouts=0</tspan></text>
+      <text xml:space="preserve" x="44" y="247"><tspan fill="#29d857">Recovery:&#160;aborts=0&#160;&#160;&#160;dev_rst=0&#160;&#160;soft_rst=0&#160;&#160;&#160;&#160;&#160;hw_rst=0</tspan></text>
+      <text xml:space="preserve" x="44" y="266"><tspan fill="#29d857">Last&#160;TSB:&#160;ldn=6&#160;evt=0x10&#160;end=0x0000&#160;dev=0x00&#160;cmd=0x00&#160;tr=0x0000&#160;OK</tspan></text>
+      <text xml:space="preserve" x="44" y="285"><tspan fill="#1fa845">------------------------------------------------------------------------------</tspan></text>
+      <text xml:space="preserve" x="44" y="304"><tspan fill="#52ff7e">15-LDN&#160;Matrix&#160;(bus:tgt.lun&#160;vs&#160;SCB&#160;0x1C2A):&#160;</tspan><tspan fill="#9effb3" font-weight="700">audit=0&#160;(100%&#160;HW/SW&#160;parity)</tspan></text>
+      <text xml:space="preserve" x="44" y="323"><tspan fill="#29d857">&#160;0&#160;b1:13.0&#160;&#160;[810d&#160;OK&#160;]&#160;|&#160;&#160;5&#160;b0:11.0*&#160;[800b&#160;OK&#160;]&#160;|&#160;&#160;a&#160;b1:06.0&#160;&#160;[8106&#160;OK&#160;]</tspan></text>
+      <text xml:space="preserve" x="44" y="342"><tspan fill="#29d857">&#160;1&#160;b1:12.0&#160;&#160;[810c&#160;OK&#160;]&#160;|&#160;&#160;6&#160;b0:04.0*&#160;[8004&#160;OK&#160;]&#160;|&#160;&#160;b&#160;b1:08.0&#160;&#160;[8108&#160;OK&#160;]</tspan></text>
+      <text xml:space="preserve" x="44" y="361"><tspan fill="#29d857">&#160;2&#160;b1:14.0&#160;&#160;[810e&#160;OK&#160;]&#160;|&#160;&#160;7&#160;b1:04.0*&#160;[8104&#160;OK&#160;]&#160;|&#160;&#160;c&#160;b1:10.0&#160;&#160;[810a&#160;OK&#160;]</tspan></text>
+      <text xml:space="preserve" x="44" y="380"><tspan fill="#29d857">&#160;3&#160;b1:15.0&#160;&#160;[810f&#160;OK&#160;]&#160;|&#160;&#160;8&#160;b1:04.1&#160;&#160;[8114&#160;OK&#160;]&#160;|&#160;&#160;d&#160;b1:09.0&#160;&#160;[8109&#160;OK&#160;]</tspan></text>
+      <text xml:space="preserve" x="44" y="399"><tspan fill="#29d857">&#160;4&#160;b0:00.0*&#160;[8000&#160;OK&#160;]&#160;|&#160;&#160;9&#160;b1:05.0&#160;&#160;[8105&#160;OK&#160;]&#160;|&#160;&#160;e&#160;b1:11.0&#160;&#160;[810b&#160;OK&#160;]</tspan></text>
+      <text xml:space="preserve" x="44" y="418"><tspan fill="#1fa845">------------------------------------------------------------------------------</tspan></text>
+      <text xml:space="preserve" x="44" y="437"><tspan fill="#9effb3" font-weight="700">Keys:&#160;[q]uit&#160;[a]udit-0x2A&#160;[s]ync-toggle&#160;[+/-]pacing&#160;[d]ebug&#160;[r]efresh</tspan></text>
+    </g>
+    <!-- Horizontal Raster Scanlines & Subtle Glass Curvature Vignette -->
+    <rect x="22" y="20" width="956" height="447" fill="url(#crt-scanlines)"/>
+    <rect x="22" y="20" width="956" height="447" fill="url(#crt-sheen)"/>
+  </g>
+
+  <!-- Tube Glass Rim Shadow -->
+  <rect x="22" y="20" width="956" height="447" rx="13" fill="none" stroke="#183320" stroke-opacity="0.55" stroke-width="1.2"/>
+
+  <!-- Monitor Bezel Silk-Screen Label & Power Indicator LED -->
+  <text xml:space="preserve" x="30" y="486" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="10.5" letter-spacing="1.2" fill="#67786c">IBM&#160;PS/2&#160;80x24&#160;CONSOLE&#160;&#160;•&#160;&#160;CORVSTAT(8)&#160;LIVE&#160;TELEMETRY&#160;&amp;&#160;SCB&#160;0x1C2A&#160;AUDIT</text>
+  <text x="924" y="486" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="9.5" letter-spacing="1.0" fill="#58665c">PWR</text>
+  <rect x="956" y="478" width="14" height="6" rx="2" fill="#3dff74" filter="url(#led-glow)"/>
+</svg>

@@ -15,7 +15,9 @@
 #ifndef _DEV_MCA_CORVREG_H_
 #define _DEV_MCA_CORVREG_H_
 
+#ifndef CORV_FREESTANDING_TYPES
 #include <sys/types.h>
+#endif
 
 /*
  * MCA Product IDs
@@ -261,5 +263,96 @@ struct corv_pos_info {
 	uint16_t	max_overlap;
 	uint16_t	num_bus;
 } __packed;
+
+/*
+ * Userland telemetry snapshot exposed via read-only sysctl hw.corvN.telemetry
+ * (CTLTYPE_STRUCT). Field ordering places all 64-bit counters first so offsets
+ * and total size (440 bytes) are identical across 32-bit i386 and 64-bit hosts
+ * without unaligned __packed accesses.
+ */
+#define CORV_TELEMETRY_VERSION		1U
+
+#define CORV_TFLAG_IS_CORVETTE		0x0001U
+#define CORV_TFLAG_IS_32BIT_DMA		0x0002U
+#define CORV_TFLAG_SEPARATE_BUS		0x0004U
+#define CORV_TFLAG_OFFLINE		0x0008U
+#define CORV_TFLAG_RESETTING		0x0010U
+#define CORV_TFLAG_NOSYNC		0x0020U
+#define CORV_TFLAG_NODISCON		0x0040U
+#define CORV_TFLAG_DEBUG		0x0080U
+#define CORV_TFLAG_ERRATUM_BARRIER	0x0100U
+#define CORV_TFLAG_AUDIT_VALID		0x0200U
+#define CORV_TFLAG_LAST_TSB_VALID	0x0400U
+#define CORV_TFLAG_LAST_TSB_FAULT	0x0800U
+
+#define CORV_SG_BUCKETS			5U	/* 1, 2-4, 5-12, 13-16, 17 */
+
+#define CORV_LDNT_MAPPED		0x01U
+#define CORV_LDNT_BUSY			0x02U
+#define CORV_LDNT_ABORTING		0x04U
+#define CORV_LDNT_NOSYNC		0x08U
+#define CORV_LDNT_HW_SAMPLED		0x10U
+
+struct corv_ldn_telemetry {
+	uint16_t	clt_hw_word;	/* Last SCB 0x1C2A 16-bit entry */
+	uint8_t		clt_flags;	/* CORV_LDNT_* */
+	uint8_t		clt_bus;
+	uint8_t		clt_target;
+	uint8_t		clt_lun;
+	uint8_t		clt_lru_rank;	/* 1 = MRU .. 15 = LRU, 0 = unmapped */
+	uint8_t		clt_pad;
+};
+
+struct corv_telemetry {
+	/* 23 x uint64_t = 184 bytes */
+	uint64_t	ct_bus_cmds[2];
+	uint64_t	ct_bus_read_bytes[2];
+	uint64_t	ct_bus_write_bytes[2];
+	uint64_t	ct_sg_hist[CORV_SG_BUCKETS];
+	uint64_t	ct_short_writes;
+	uint64_t	ct_lru_hits;
+	uint64_t	ct_lru_misses;
+	uint64_t	ct_dma_retries;
+	uint64_t	ct_dma_errors;
+	uint64_t	ct_scsi_parity;
+	uint64_t	ct_fw_timeouts;
+	uint64_t	ct_aborts;
+	uint64_t	ct_dev_resets;
+	uint64_t	ct_soft_resets;
+	uint64_t	ct_hw_resets;
+	uint64_t	ct_ldn_evictions;
+
+	/* 6 x uint32_t = 24 bytes (offset 184..207) */
+	uint32_t	ct_version;
+	uint32_t	ct_flags;
+	uint32_t	ct_iobase;
+	uint32_t	ct_reset_gen;
+	uint32_t	ct_active_count;
+	uint32_t	ct_audit_mismatches;
+
+	/* 16 bytes of 16-bit / 8-bit identity & config (offset 208..223) */
+	uint16_t	ct_mca_id;
+	uint16_t	ct_fw_rev;
+	uint16_t	ct_fw_timeout;
+	uint8_t		ct_slot;	/* 1-based MCA slot number */
+	uint8_t		ct_irq;
+	uint8_t		ct_pacing;
+	uint8_t		ct_pos4b;
+	uint8_t		ct_nbus;
+	uint8_t		ct_ntargets;
+	uint8_t		ct_adapter_id[2];
+	uint8_t		ct_last_tsb_ldn;
+	uint8_t		ct_last_tsb_event;
+
+	/* 26-byte TSB + 6-byte pad = 32 bytes (offset 224..255) */
+	struct corv_tsb	ct_last_tsb;
+	uint8_t		ct_tsb_pad[6];
+
+	/* Printable VPD1 summary = 64 bytes (offset 256..319) */
+	char		ct_vpd[64];
+
+	/* 15 x 8-byte LDN entries = 120 bytes (offset 320..439) */
+	struct corv_ldn_telemetry ct_ldn[CORV_LDN_MAX];
+};
 
 #endif /* _DEV_MCA_CORVREG_H_ */

@@ -2056,6 +2056,119 @@ main(void)
 	mutex_exit(&sc.sc_lock);
 	printf("[PASS] T38 (F7/F8/F10): Transient 0x3F->0x0F POST drain, Spock CMD_FAIL abort & F10 pacing->ASSIGN verified\n");
 
-	printf("ALL 39 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T39: corv_fill_telemetry_locked() ABI, LRU rank, audit sample invalidation & fault-TSB latch ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	sc.sc_mca_id = CORV_MCA_ID_CORVETTE;
+	sc.sc_fw_rev = 0x077;
+	sc.sc_iobase = 0x3540;
+	sc.sc_irq = 14;
+	sc.sc_slot = 2;
+	sc.sc_is_32bit_slot = true;
+	sc.sc_separate_bus = true;
+	sc.sc_nbus = 2;
+	sc.sc_ntargets = 16;
+	sc.sc_adapter_id[0] = 7;
+	sc.sc_adapter_id[1] = 7;
+	sc.sc_chan[1].chan_adapter = &sc.sc_adapter;
+	sc.sc_chan[1].chan_channel = 1;
+	snprintf(sc.sc_vpd, sizeof(sc.sc_vpd), "VPD1 IBM SCSI-2 F/W CORVETTE REV77");
+	g_hw.auto_imm_ack = true;
+
+	mutex_enter(&sc.sc_lock);
+	assert(corv_alloc_ldn(&sc, 0, 4, 0) == 0);
+	sc.sc_ldn[0].ldn_reserved = false;
+	assert(corv_alloc_ldn(&sc, 1, 9, 2) == 1);
+	sc.sc_ldn[1].ldn_reserved = false;
+	/* Cache hit on LDN 0 makes LDN 0 MRU (rank 1) and LDN 1 rank 2 */
+	assert(corv_alloc_ldn(&sc, 0, 4, 0) == 0);
+	sc.sc_ldn[0].ldn_reserved = false;
+
+	/* Populate SCB 0x2A hardware LDN map response and run audit */
+	uint16_t t39_hw_map[CORV_LDN_MAX + 1];
+	memset(t39_hw_map, 0, sizeof(t39_hw_map));
+	t39_hw_map[0] = htole16(CORV_LDNMAP_ASSIGNED | 4);
+	t39_hw_map[1] = htole16(CORV_LDNMAP_ASSIGNED | CORV_LDNMAP_BUS1 |
+	    (2U << CORV_LDNMAP_LUN_SHIFT) | 9);
+	g_hw.hba_scb_raw = (const uint8_t *)&pool.scb[CORV_LDN_HBA];
+	g_hw.ldn_map_target = pool.ldn_map;
+	g_hw.ldn_map_resp = t39_hw_map;
+	g_hw.auto_get_ldn_map_ok = true;
+	int t39_mis = -1;
+	assert(corv_audit_ldn_map_locked(&sc, &t39_mis) == 0 && t39_mis == 0);
+	g_hw.auto_get_ldn_map_ok = false;
+
+	/* Latch a physical Bus 1 HVD diff-sense fault TSB on LDN 1 */
+	struct scsipi_periph p_t39 = { .periph_target = 9, .periph_lun = 2 };
+	struct scsipi_xfer xs_t39;
+	uint8_t buf_t39[512];
+	memset(&xs_t39, 0, sizeof(xs_t39));
+	xs_t39.xs_periph = &p_t39;
+	xs_t39.xs_control = XS_CTL_DATA_IN;
+	xs_t39.cmdlen = 10;
+	xs_t39.cmd[0] = 0x28;
+	xs_t39.data = buf_t39;
+	xs_t39.datalen = sizeof(buf_t39);
+	mutex_exit(&sc.sc_lock);
+
+	sc.sc_chan[1].chan_channel = 1;
+	corv_scsipi_request(&sc.sc_chan[1], ADAPTER_REQ_RUN_XFER, &xs_t39);
+	pool.tsb[1].tsb_end_status = htole16(0x0004);
+	pool.tsb[1].tsb_retry_count = htole16(CORV_TSB_FLAG_ERR_LOG);
+	pool.tsb[1].tsb_dev_error = CORV_DEV_ERR_DIFF1;
+	pool.tsb[1].tsb_reserved2 = htole16(0x7707);
+	pool.tsb[1].tsb_residual = htole32(512);
+	hw_push_isr(CORV_ISR_CMD_FAIL | 1);
+	assert(corv_intr(&sc) == 1);
+	assert(xs_t39.error == XS_DRIVER_STUFFUP);
+
+	/* Subsequent clean SCB_OK on LDN 0 must NOT overwrite latched fault TSB */
+	struct scsipi_periph p0_t39 = { .periph_target = 4, .periph_lun = 0 };
+	memset(&xs_t39, 0, sizeof(xs_t39));
+	xs_t39.xs_periph = &p0_t39;
+	xs_t39.xs_control = XS_CTL_DATA_IN;
+	xs_t39.cmdlen = 10;
+	xs_t39.cmd[0] = 0x28;
+	xs_t39.data = buf_t39;
+	xs_t39.datalen = sizeof(buf_t39);
+	sc.sc_chan[0].chan_channel = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_t39);
+	memset(&pool.tsb[0], 0, sizeof(pool.tsb[0]));
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs_t39.error == XS_NOERROR);
+
+	struct corv_telemetry ct;
+	mutex_enter(&sc.sc_lock);
+	corv_fill_telemetry_locked(&sc, &ct);
+	assert(ct.ct_version == CORV_TELEMETRY_VERSION);
+	assert(ct.ct_mca_id == CORV_MCA_ID_CORVETTE && ct.ct_fw_rev == 0x077);
+	assert(ct.ct_slot == 3 && ct.ct_iobase == 0x3540 && ct.ct_irq == 14);
+	assert((ct.ct_flags & (CORV_TFLAG_IS_CORVETTE | CORV_TFLAG_IS_32BIT_DMA |
+	    CORV_TFLAG_SEPARATE_BUS | CORV_TFLAG_AUDIT_VALID |
+	    CORV_TFLAG_LAST_TSB_VALID | CORV_TFLAG_LAST_TSB_FAULT)) ==
+	    (CORV_TFLAG_IS_CORVETTE | CORV_TFLAG_IS_32BIT_DMA |
+	     CORV_TFLAG_SEPARATE_BUS | CORV_TFLAG_AUDIT_VALID |
+	     CORV_TFLAG_LAST_TSB_VALID | CORV_TFLAG_LAST_TSB_FAULT));
+	assert(ct.ct_bus_cmds[0] == 1 && ct.ct_bus_read_bytes[0] == 512);
+	assert(ct.ct_lru_hits >= 2 && ct.ct_lru_misses == 2);
+	assert(ct.ct_ldn[0].clt_lru_rank == 1 && ct.ct_ldn[1].clt_lru_rank == 2);
+	assert((ct.ct_ldn[0].clt_flags & CORV_LDNT_HW_SAMPLED) != 0);
+	assert(ct.ct_last_tsb_ldn == 1 &&
+	    ct.ct_last_tsb.tsb_dev_error == CORV_DEV_ERR_DIFF1 &&
+	    le16toh(ct.ct_last_tsb.tsb_reserved2) == 0x7707);
+
+	/* Allocating a new LDN clears global AUDIT_VALID & that slot's HW_SAMPLED */
+	assert(corv_alloc_ldn(&sc, 0, 5, 0) == 2);
+	sc.sc_ldn[2].ldn_reserved = false;
+	corv_fill_telemetry_locked(&sc, &ct);
+	assert((ct.ct_flags & CORV_TFLAG_AUDIT_VALID) == 0);
+	assert((ct.ct_ldn[2].clt_flags & CORV_LDNT_HW_SAMPLED) == 0);
+	assert((ct.ct_ldn[0].clt_flags & CORV_LDNT_HW_SAMPLED) != 0);
+	mutex_exit(&sc.sc_lock);
+	printf("[PASS] T39: corv_fill_telemetry_locked() 440B ABI, LRU ranks, sample invalidation & fault-TSB latch\n");
+
+	printf("ALL 40 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

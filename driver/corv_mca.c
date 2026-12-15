@@ -73,6 +73,8 @@ struct corv_ldn {
 	bool			 ldn_reserved;		/* Held across ASSIGN */
 	bool			 ldn_draining;		/* Waiting for callout */
 	bool			 ldn_abort_ack_pending;	/* Waiting for late ABORT */
+	bool			 ldn_hw_sampled;	/* SCB 0x1C2A word valid */
+	uint16_t		 ldn_hw_word;		/* Last SCB 0x1C2A word */
 	uint64_t		 ldn_last_used;
 	struct corv_ccb		*ldn_ccb;
 };
@@ -98,6 +100,13 @@ struct corv_stats {
 	uint64_t		 soft_resets;
 	uint64_t		 hw_resets;
 	uint64_t		 ldn_evictions;
+	uint64_t		 bus_cmds[CORV_MAX_BUS];
+	uint64_t		 bus_read_bytes[CORV_MAX_BUS];
+	uint64_t		 bus_write_bytes[CORV_MAX_BUS];
+	uint64_t		 sg_hist[CORV_SG_BUCKETS];
+	uint64_t		 short_writes;
+	uint64_t		 lru_hits;
+	uint64_t		 lru_misses;
 };
 
 struct corv_softc {
@@ -108,6 +117,7 @@ struct corv_softc {
 	bus_dma_tag_t		 sc_data_dmat;	/* 32-bit zero-copy data tag */
 	mca_chipset_tag_t	 sc_mc;		/* MCA chipset for POS isolation */
 	int			 sc_slot;	/* MCA slot number (0..7) */
+	uint32_t		 sc_iobase;	/* Base I/O port (0x3540..0x3578) */
 	void			*sc_ih;
 	kmutex_t		 sc_lock;
 
@@ -130,6 +140,13 @@ struct corv_softc {
 	int			 sc_adapter_id[CORV_MAX_BUS];
 	int			 sc_irq;
 	struct corv_stats	 sc_stats;
+	int			 sc_last_audit_mismatches;
+	bool			 sc_last_audit_valid;
+	struct corv_tsb		 sc_last_tsb;
+	uint8_t			 sc_last_tsb_ldn;
+	uint8_t			 sc_last_tsb_event;
+	bool			 sc_last_tsb_valid;
+	bool			 sc_last_tsb_fault;
 #ifdef _KERNEL
 	struct sysctllog	*sc_clog;
 	struct evcnt		 sc_ev_dma_retries;
@@ -209,6 +226,8 @@ static int	corv_set_nosync_locked(struct corv_softc *, bool);
 static int	corv_set_pacing_locked(struct corv_softc *, int);
 static int	corv_set_fw_timeout_locked(struct corv_softc *, int);
 static int	corv_audit_ldn_map_locked(struct corv_softc *, int *);
+static void	corv_fill_telemetry_locked(const struct corv_softc *,
+		    struct corv_telemetry *) __attribute__((unused));
 static int	corv_assign_ldn(struct corv_softc *, int, int, int, int, int);
 static int	corv_alloc_ldn(struct corv_softc *, int, int, int);
 
@@ -563,11 +582,15 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 		sc->sc_ldn[i].ldn_mapped = false;
 		sc->sc_ldn[i].ldn_reserved = false;
 		sc->sc_ldn[i].ldn_abort_ack_pending = false;
+		sc->sc_ldn[i].ldn_hw_sampled = false;
+		sc->sc_ldn[i].ldn_hw_word = 0;
 	}
 
 	sc->sc_active_count = 0;
 	sc->sc_erratum_barrier = false;
 	sc->sc_sync_clear_pending = false;
+	sc->sc_last_audit_mismatches = 0;
+	sc->sc_last_audit_valid = false;
 
 	if (isolated_offline) {
 		sc->sc_offline = true;
@@ -1048,6 +1071,7 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 				return -1;
 			sc->sc_ldn[i].ldn_reserved = true;
 			sc->sc_ldn[i].ldn_last_used = ++sc->sc_lru_clock;
+			sc->sc_stats.lru_hits++;
 			return i;
 		}
 	}
@@ -1132,10 +1156,14 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 
 	if (was_mapped)
 		CORV_STAT_INC(sc, ldn_evictions);
+	sc->sc_stats.lru_misses++;
 	sc->sc_ldn[lru_idx].ldn_bus = bus;
 	sc->sc_ldn[lru_idx].ldn_target = target;
 	sc->sc_ldn[lru_idx].ldn_lun = lun;
 	sc->sc_ldn[lru_idx].ldn_mapped = true;
+	sc->sc_ldn[lru_idx].ldn_hw_sampled = false;
+	sc->sc_ldn[lru_idx].ldn_hw_word = 0;
+	sc->sc_last_audit_valid = false;
 	sc->sc_ldn[lru_idx].ldn_last_used = ++sc->sc_lru_clock;
 	sc->sc_hba_busy = false;
 	return lru_idx;
@@ -1410,6 +1438,8 @@ corv_audit_ldn_map_locked(struct corv_softc *sc, int *mismatches_out)
 
 	for (i = 0; i < CORV_LDN_MAX; i++) {
 		uint16_t ent = le16toh(sc->sc_pool->ldn_map[i]);
+		sc->sc_ldn[i].ldn_hw_word = ent;
+		sc->sc_ldn[i].ldn_hw_sampled = true;
 		if (!sc->sc_ldn[i].ldn_mapped) {
 			if (ent != 0) {
 				mismatches++;
@@ -1440,12 +1470,162 @@ corv_audit_ldn_map_locked(struct corv_softc *sc, int *mismatches_out)
 		}
 	}
 
+	sc->sc_last_audit_mismatches = mismatches;
+	sc->sc_last_audit_valid = true;
+
 	if (mismatches_out != NULL)
 		*mismatches_out = mismatches;
 	return 0;
 }
 
+/*
+ * Populate a passive 440-byte userland telemetry snapshot under sc_lock.
+ * Does not issue any HBA I/O, so 1 Hz userland polling cannot perturb active
+ * transfers or contend with recovery.
+ */
+static void
+corv_fill_telemetry_locked(const struct corv_softc *sc,
+    struct corv_telemetry *ct)
+{
+	int i, j;
+
+	_Static_assert(sizeof(struct corv_ldn_telemetry) == 8,
+	    "corv_ldn_telemetry must be 8 bytes");
+	_Static_assert(sizeof(struct corv_telemetry) == 440,
+	    "corv_telemetry must be 440 bytes");
+
+	memset(ct, 0, sizeof(*ct));
+
+	for (i = 0; i < CORV_MAX_BUS; i++) {
+		ct->ct_bus_cmds[i] = sc->sc_stats.bus_cmds[i];
+		ct->ct_bus_read_bytes[i] = sc->sc_stats.bus_read_bytes[i];
+		ct->ct_bus_write_bytes[i] = sc->sc_stats.bus_write_bytes[i];
+	}
+	for (i = 0; i < (int)CORV_SG_BUCKETS; i++)
+		ct->ct_sg_hist[i] = sc->sc_stats.sg_hist[i];
+
+	ct->ct_short_writes = sc->sc_stats.short_writes;
+	ct->ct_lru_hits = sc->sc_stats.lru_hits;
+	ct->ct_lru_misses = sc->sc_stats.lru_misses;
+	ct->ct_dma_retries = sc->sc_stats.dma_retries;
+	ct->ct_dma_errors = sc->sc_stats.dma_errors;
+	ct->ct_scsi_parity = sc->sc_stats.scsi_parity;
+	ct->ct_fw_timeouts = sc->sc_stats.fw_timeouts;
+	ct->ct_aborts = sc->sc_stats.aborts;
+	ct->ct_dev_resets = sc->sc_stats.dev_resets;
+	ct->ct_soft_resets = sc->sc_stats.soft_resets;
+	ct->ct_hw_resets = sc->sc_stats.hw_resets;
+	ct->ct_ldn_evictions = sc->sc_stats.ldn_evictions;
+
+	ct->ct_version = CORV_TELEMETRY_VERSION;
+	ct->ct_flags = 0;
+	if (sc->sc_is_corvette)
+		ct->ct_flags |= CORV_TFLAG_IS_CORVETTE;
+	if (sc->sc_is_32bit_slot)
+		ct->ct_flags |= CORV_TFLAG_IS_32BIT_DMA;
+	if (sc->sc_separate_bus)
+		ct->ct_flags |= CORV_TFLAG_SEPARATE_BUS;
+	if (sc->sc_offline)
+		ct->ct_flags |= CORV_TFLAG_OFFLINE;
+	if (sc->sc_resetting)
+		ct->ct_flags |= CORV_TFLAG_RESETTING;
+	if (sc->sc_nosync)
+		ct->ct_flags |= CORV_TFLAG_NOSYNC;
+	if (sc->sc_nodiscon)
+		ct->ct_flags |= CORV_TFLAG_NODISCON;
+	if (sc->sc_debug)
+		ct->ct_flags |= CORV_TFLAG_DEBUG;
+	if (sc->sc_erratum_barrier)
+		ct->ct_flags |= CORV_TFLAG_ERRATUM_BARRIER;
+	if (sc->sc_last_audit_valid)
+		ct->ct_flags |= CORV_TFLAG_AUDIT_VALID;
+	if (sc->sc_last_tsb_valid)
+		ct->ct_flags |= CORV_TFLAG_LAST_TSB_VALID;
+	if (sc->sc_last_tsb_fault)
+		ct->ct_flags |= CORV_TFLAG_LAST_TSB_FAULT;
+
+	ct->ct_iobase = sc->sc_iobase;
+	ct->ct_reset_gen = sc->sc_reset_gen;
+	ct->ct_active_count = (sc->sc_active_count > 0) ?
+	    (uint32_t)sc->sc_active_count : 0;
+	ct->ct_audit_mismatches = (sc->sc_last_audit_mismatches > 0) ?
+	    (uint32_t)sc->sc_last_audit_mismatches : 0;
+
+	ct->ct_mca_id = sc->sc_mca_id;
+	ct->ct_fw_rev = sc->sc_fw_rev;
+	ct->ct_fw_timeout = sc->sc_fw_timeout;
+	ct->ct_slot = (uint8_t)(sc->sc_slot + 1);
+	ct->ct_irq = (uint8_t)sc->sc_irq;
+	ct->ct_pacing = sc->sc_pacing;
+	ct->ct_pos4b = sc->sc_pos4b;
+	ct->ct_nbus = (uint8_t)sc->sc_nbus;
+	ct->ct_ntargets = (uint8_t)sc->sc_ntargets;
+	ct->ct_adapter_id[0] = (uint8_t)sc->sc_adapter_id[0];
+	ct->ct_adapter_id[1] = (uint8_t)sc->sc_adapter_id[1];
+	ct->ct_last_tsb_ldn = sc->sc_last_tsb_ldn;
+	ct->ct_last_tsb_event = sc->sc_last_tsb_event;
+	ct->ct_last_tsb = sc->sc_last_tsb;
+	memcpy(ct->ct_vpd, sc->sc_vpd, sizeof(ct->ct_vpd));
+	ct->ct_vpd[sizeof(ct->ct_vpd) - 1] = '\0';
+
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		const struct corv_ldn *l = &sc->sc_ldn[i];
+		struct corv_ldn_telemetry *lt = &ct->ct_ldn[i];
+		uint8_t f = 0;
+
+		lt->clt_hw_word = l->ldn_hw_word;
+		if (l->ldn_hw_sampled)
+			f |= CORV_LDNT_HW_SAMPLED;
+		if (l->ldn_mapped) {
+			uint8_t rank = 1;
+			f |= CORV_LDNT_MAPPED;
+			lt->clt_bus = (uint8_t)l->ldn_bus;
+			lt->clt_target = (uint8_t)l->ldn_target;
+			lt->clt_lun = (uint8_t)l->ldn_lun;
+			if (sc->sc_nosync ||
+			    (l->ldn_bus >= 0 && l->ldn_bus < CORV_MAX_BUS &&
+			     l->ldn_target >= 0 && l->ldn_target < 16 &&
+			     (sc->sc_target_nosync[l->ldn_bus] &
+			      (1U << l->ldn_target)) != 0))
+				f |= CORV_LDNT_NOSYNC;
+			for (j = 0; j < CORV_LDN_MAX; j++) {
+				if (j != i && sc->sc_ldn[j].ldn_mapped &&
+				    sc->sc_ldn[j].ldn_last_used >
+				    l->ldn_last_used)
+					rank++;
+			}
+			lt->clt_lru_rank = rank;
+		}
+		if (l->ldn_busy)
+			f |= CORV_LDNT_BUSY;
+		if (l->ldn_abort_ack_pending ||
+		    (l->ldn_ccb != NULL &&
+		     (l->ldn_ccb->ccb_flags & CORV_CCB_ABORTING) != 0))
+			f |= CORV_LDNT_ABORTING;
+		lt->clt_flags = f;
+	}
+}
+
 #ifdef _KERNEL
+static int
+corv_sysctl_telemetry(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node;
+	struct corv_softc *sc;
+	struct corv_telemetry ct;
+
+	node = *rnode;
+	sc = node.sysctl_data;
+
+	mutex_enter(&sc->sc_lock);
+	corv_fill_telemetry_locked(sc, &ct);
+	mutex_exit(&sc->sc_lock);
+
+	node.sysctl_data = &ct;
+	node.sysctl_size = sizeof(ct);
+	return sysctl_lookup(SYSCTLFN_CALL(&node));
+}
+
 static int
 corv_sysctl_nosync(SYSCTLFN_ARGS)
 {
@@ -1584,6 +1764,12 @@ corv_sysctl_setup(struct corv_softc *sc)
 	    SYSCTL_DESCR("Live hardware LDN map parity audit mismatch count (0 = parity)"),
 	    corv_sysctl_ldn_audit, 0, (void *)sc, 0, CTL_HW, root_num,
 	    CTL_CREATE, CTL_EOL);
+	(void)sysctl_createv(&sc->sc_clog, 0, NULL, NULL,
+	    CTLFLAG_READONLY, CTLTYPE_STRUCT, "telemetry",
+	    SYSCTL_DESCR("Adapter telemetry snapshot (struct corv_telemetry)"),
+	    corv_sysctl_telemetry, 0, (void *)sc,
+	    sizeof(struct corv_telemetry),
+	    CTL_HW, root_num, CTL_CREATE, CTL_EOL);
 }
 #endif
 
@@ -1663,6 +1849,7 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 
 	io_idx = (ma->ma_pos[2] & CORV_POS2_IO_MASK) >> CORV_POS2_IO_SHIFT;
 	iobase = CORV_IO_BASE_MIN + (io_idx * CORV_IO_STRIDE);
+	sc->sc_iobase = (uint32_t)iobase;
 
 	sc->sc_irq = 14;
 	if (sc->sc_is_corvette && (ma->ma_pos[6] == 0) &&
@@ -2167,6 +2354,22 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 			return;
 		}
 
+		if (small_write)
+			sc->sc_stats.short_writes++;
+		if (xs->datalen > 0) {
+			int nsegs = ccb->ccb_dmamap->dm_nsegs;
+			if (nsegs <= 1)
+				sc->sc_stats.sg_hist[0]++;
+			else if (nsegs <= 4)
+				sc->sc_stats.sg_hist[1]++;
+			else if (nsegs <= 12)
+				sc->sc_stats.sg_hist[2]++;
+			else if (nsegs <= 16)
+				sc->sc_stats.sg_hist[3]++;
+			else
+				sc->sc_stats.sg_hist[4]++;
+		}
+
 		if (xs->xs_control & XS_CTL_POLL) {
 			int timeout = uimax(xs->timeout, 1000) * 1000;
 			uint8_t done_ldn;
@@ -2494,11 +2697,34 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 		xs->error = XS_TIMEOUT;
 		xs->resid = xs->datalen;
 	} else {
+		int done_bus = (sc->sc_ldn[ldn].ldn_bus >= 0 &&
+		    sc->sc_ldn[ldn].ldn_bus < CORV_MAX_BUS) ?
+		    sc->sc_ldn[ldn].ldn_bus : 0;
+		uint32_t xfer = (uint32_t)xs->datalen - resid;
+
 		switch (event) {
 		case CORV_ISR_SCB_OK:
 		case CORV_ISR_SCB_RETRY:
 			if (event == CORV_ISR_SCB_RETRY)
 				CORV_STAT_INC(sc, dma_retries);
+			sc->sc_stats.bus_cmds[done_bus]++;
+			if (xs->datalen > 0) {
+				if (xs->xs_control & XS_CTL_DATA_IN)
+					sc->sc_stats.bus_read_bytes[done_bus] +=
+					    xfer;
+				else
+					sc->sc_stats.bus_write_bytes[done_bus] +=
+					    xfer;
+			}
+			if (!sc->sc_last_tsb_valid || !sc->sc_last_tsb_fault ||
+			    event == CORV_ISR_SCB_RETRY) {
+				sc->sc_last_tsb = *tsb;
+				sc->sc_last_tsb_ldn = ldn;
+				sc->sc_last_tsb_event = event;
+				sc->sc_last_tsb_valid = true;
+				if (event == CORV_ISR_SCB_RETRY)
+					sc->sc_last_tsb_fault = true;
+			}
 			xs->status = SCSI_OK;
 			xs->error = XS_NOERROR;
 			xs->resid = (int)resid;
@@ -2573,6 +2799,15 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 				    flags, tsb->tsb_dev_status,
 				    tsb->tsb_cmd_status, dev_err, cmd_err,
 				    trace, resid, errlog);
+			}
+
+			if (dev_err != CORV_DEV_ERR_SELTIMEOUT &&
+			    cmd_err != CORV_DEV_ERR_SELTIMEOUT) {
+				sc->sc_last_tsb = *tsb;
+				sc->sc_last_tsb_ldn = ldn;
+				sc->sc_last_tsb_event = event;
+				sc->sc_last_tsb_valid = true;
+				sc->sc_last_tsb_fault = true;
 			}
 
 			if (dev_err == CORV_DEV_ERR_SELTIMEOUT ||

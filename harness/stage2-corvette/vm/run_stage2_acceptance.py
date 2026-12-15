@@ -247,6 +247,26 @@ def main() -> int:
         if rc != 0:
             raise RuntimeError(f"Bus 1 write / non-aliasing check failed (rc={rc})")
 
+        rc, cs_out = r.run_sh(
+            "(dd if=/dev/rsd2d of=/dev/null bs=65536 count=64 2>/dev/null &) ; "
+            "/usr/sbin/corvstat -n 2 -i 1 -a -m </dev/null",
+            "CORVSTAT_LIVE",
+            max_steps=120,
+        )
+        for cs_needle in (
+            "corv0 [MCA 0x8efc Rev 0x077]",
+            "ONLINE 32b Zero-Copy",
+            "VPD1 IBM SCSI-2 F/W CORVETTE REV77",
+            "ShortW(<4B): 15",
+            "audit=0 (100% HW/SW parity)",
+            "[8004 OK ]",
+            "[8104 OK ]",
+        ):
+            if rc != 0 or cs_needle not in cs_out:
+                raise RuntimeError(
+                    f"Live corvstat check failed (rc={rc}, missing {cs_needle!r})"
+                )
+
         rc, out = r.run_sh(
             "sha256 /mnt/r18_verify.bin /mnt2/r18_verify.bin > /mnt/r18_sha.txt && "
             "sha256 /tmp/mnt3/bus1_t4.bin > /tmp/mnt3/bus1_sha.txt && "

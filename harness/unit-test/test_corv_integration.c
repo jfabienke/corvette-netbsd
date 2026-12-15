@@ -392,6 +392,8 @@ static void scsipi_done(struct scsipi_xfer *xs) {
 
 #define CORV_SIMULATE_I386
 #include "../../driver/corv_mca.c"
+#define CORVSTAT_LIB_ONLY
+#include "../../tools/corvstat/corvstat.c"
 
 static void
 drive_async_completion(struct corv_softc *sc)
@@ -1350,12 +1352,83 @@ main(void)
 	mutex_exit(&sc.sc_lock);
 	printf("[PASS] I21 (F7/F9): Transient 0x3F->0x0F POST recovery stays online + dual-bus R/W + LDN audit=0\n");
 
+	/* ---- I22: End-to-end corv_fill_telemetry_locked() -> corvstat_render_frame() verification ---- */
+	{
+		struct corv_telemetry ct_live;
+		char cs_frame[6144];
+		struct scsipi_xfer xs_w0, xs_w1;
+
+		/* Issue 2-byte short write on Bus 0 target 4 + 512B write on Bus 1 target 4 */
+		memset(&xs_w0, 0, sizeof(xs_w0));
+		xs_w0.xs_periph = &p4;
+		xs_w0.xs_control = XS_CTL_DATA_OUT;
+		xs_w0.cmdlen = 6;
+		xs_w0.cmd[0] = 0x15; /* MODE SELECT(6) */
+		xs_w0.cmd[4] = 2;
+		xs_w0.data = buf_a;
+		xs_w0.datalen = 2;
+		corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_w0);
+		drive_async_completion(&sc);
+
+		memset(&xs_w1, 0, sizeof(xs_w1));
+		xs_w1.xs_periph = &p_b1_t4;
+		xs_w1.xs_control = XS_CTL_DATA_OUT;
+		xs_w1.cmdlen = 10;
+		xs_w1.cmd[0] = 0x2a; /* WRITE(10) */
+		xs_w1.cmd[8] = 1;
+		xs_w1.data = buf_a;
+		xs_w1.datalen = 512;
+		corv_scsipi_request(&sc.sc_chan[1], ADAPTER_REQ_RUN_XFER, &xs_w1);
+		drive_async_completion(&sc);
+		assert(xs_w1.error == XS_NOERROR);
+
+		int i22_mis = -1;
+		mutex_enter(&sc.sc_lock);
+		assert(corv_audit_ldn_map_locked(&sc, &i22_mis) == 0 && i22_mis == 0);
+		corv_fill_telemetry_locked(&sc, &ct_live);
+		mutex_exit(&sc.sc_lock);
+
+		assert(ct_live.ct_version == CORV_TELEMETRY_VERSION);
+		assert(ct_live.ct_mca_id == CORV_MCA_ID_CORVETTE && ct_live.ct_fw_rev == 0x077);
+		assert((ct_live.ct_flags & (CORV_TFLAG_IS_CORVETTE | CORV_TFLAG_IS_32BIT_DMA |
+		    CORV_TFLAG_SEPARATE_BUS | CORV_TFLAG_AUDIT_VALID)) ==
+		    (CORV_TFLAG_IS_CORVETTE | CORV_TFLAG_IS_32BIT_DMA |
+		     CORV_TFLAG_SEPARATE_BUS | CORV_TFLAG_AUDIT_VALID));
+		assert(ct_live.ct_audit_mismatches == 0);
+		assert(ct_live.ct_bus_read_bytes[0] >= 512 && ct_live.ct_bus_write_bytes[0] >= 2);
+		assert(ct_live.ct_bus_read_bytes[1] >= 512 && ct_live.ct_bus_write_bytes[1] >= 512);
+		assert(ct_live.ct_sg_hist[0] >= 3);
+		assert(ct_live.ct_short_writes >= 1);
+
+		size_t flen = corvstat_render_frame(cs_frame, sizeof(cs_frame),
+		    "corv0", &ct_live, NULL, 0, false, false, false, NULL);
+		assert(flen > 200 && flen < sizeof(cs_frame) - 1);
+		assert(strstr(cs_frame, "corv0 [MCA 0x8efc Rev 0x077]") != NULL);
+		assert(strstr(cs_frame, "ONLINE 32b Zero-Copy") != NULL);
+		assert(strstr(cs_frame, "VPD1 IBM SCSI-2 F/W CORVETTE REV77") != NULL);
+		assert(strstr(cs_frame, "audit=0 (100% HW/SW parity)") != NULL);
+		assert(strstr(cs_frame, "b0:04.0  [8004 OK ]") != NULL);
+		assert(strstr(cs_frame, "b1:04.0  [8104 OK ]") != NULL);
+
+		/* Verify every rendered line fits <= 79 columns */
+		const char *p = cs_frame;
+		while (*p != '\0') {
+			const char *nl = strchr(p, '\n');
+			size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+			assert(ll <= 79);
+			if (!nl)
+				break;
+			p = nl + 1;
+		}
+	}
+	printf("[PASS] I22: End-to-end corv_telemetry + corvstat 80x24 frame verified (dual-bus/17-SG/0x1C2A parity)\n");
+
 	/* Cleanup allocated stub DMA maps */
 	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
 	for (i = 0; i < CORV_LDN_MAX; i++)
 		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
 	emu_close();
 
-	printf("ALL 21 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	printf("ALL 22 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
 	return 0;
 }

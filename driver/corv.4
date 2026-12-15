@@ -164,12 +164,24 @@ against the driver's software LDN table.
 Any discrepancies are logged to the console, and the variable returns the
 mismatch count
 .Pq Li 0 No indicates 100% parity .
+.It Va hw.corvN.telemetry
+Read-only binary
+.Vt struct corv_telemetry
+snapshot
+.Pq 440 bytes
+providing passive, non-intrusive adapter configuration, dual-bus command and
+byte throughput counters, hardware scatter-gather descriptor histogram,
+short-write erratum serialization count, all nine
+.Xr evcnt 9
+counters, the most recent latched Termination Status Block, and the 15-entry
+LDN matrix for
+.Xr corvstat 8 .
 .El
 .Sh EVENT COUNTERS
 Each attached instance registers nine miscellaneous
 .Xr evcnt 9
 counters under its device name
-.Pq viewable via Dq Li "vmstat -e" :
+.Pq viewable via Dq Li "vmstat -e" No or Xr corvstat 8 :
 .Bl -tag -width "ldn_evictions" -compact
 .It Va dma_retries
 SCBs completed after firmware retries
@@ -202,15 +214,16 @@ invoked during error escalation.
 Previously mapped idle LDNs evicted or overwritten by LRU allocation.
 .El
 .Sh SEE ALSO
+.Xr vmstat 1 ,
 .Xr aha 4 ,
 .Xr esp 4 ,
 .Xr evcnt 9 ,
 .Xr intro 4 ,
 .Xr mca 4 ,
 .Xr scsi 4 ,
+.Xr corvstat 8 ,
 .Xr sysctl 8 ,
-.Xr userconf 4 ,
-.Xr vmstat 1
+.Xr userconf 4
 .Sh HISTORY
 The
 .Nm

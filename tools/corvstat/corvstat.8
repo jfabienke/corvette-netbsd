@@ -1,0 +1,126 @@
+.\"	$NetBSD$
+.\"
+.\" Copyright (c) 2026 The NetBSD Foundation, Inc.
+.\" All rights reserved.
+.\"
+.Dd December 15, 2026
+.Dt CORVSTAT 8
+.Os
+.Sh NAME
+.Nm corvstat
+.Nd live telemetry and hardware parity monitor for IBM Corvette MCA SCSI adapters
+.Sh SYNOPSIS
+.Nm
+.Op Fl 1amh
+.Op Fl d Ar corvN
+.Op Fl i Ar seconds
+.Op Fl n Ar count
+.Op Fl -demo
+.Sh DESCRIPTION
+The
+.Nm
+utility monitors an attached
+.Xr corv 4
+IBM PS/2 SCSI-2 Fast/Wide Adapter/A
+.Pq Dq Corvette , MCA ID Li 0x8EFC
+or IBM PS/2 SCSI Adapter
+.Pq Dq Spock , Li 0x8EFF / Li 0x8EFE
+in real time on an 80\(mu24 VGA or serial console.
+.Pp
+On each refresh cycle,
+.Nm
+queries the passive
+.Va hw.corvN.telemetry
+.Xr sysctl 8
+snapshot without perturbing active SCSI DMA transfers and displays:
+.Bl -bullet -compact
+.It
+Adapter MCA slot, I/O base, IRQ, microcode revision, flash VPD1 summary,
+32-bit zero-copy vs. 24-bit DMA mode, and Separate vs. Combined bus topology.
+.It
+Per-channel
+.Pq Li scsibus0 No and Li scsibus1
+throughput
+.Pq MB/s ,
+IOPS, and cumulative read/write MiB.
+.It
+Active command openings
+.Pq Li 0\(en15 ,
+1/2/3-byte concurrent-write erratum serializations, and LDN LRU cache hit
+rate and eviction count.
+.It
+Hardware scatter-gather segment distribution across 1 to 17 descriptors.
+.It
+All nine hardware health and 4-tier recovery counters, plus the most recent
+latched 26-byte Termination Status Block
+.Pq TSB
+including decoded physical bus faults and the Rev 0x77 firmware trace word.
+.It
+A 3\(mu5 matrix comparing the driver's 15 Logical Device Numbers
+.Pq Li 0x0\(en0xE
+against the adapter's live
+.Dv GET LDN ASSIGNMENT MAP
+.Pq SCB Li 0x1C2A
+table.
+.El
+.Sh OPTIONS
+.Bl -tag -width "-i seconds"
+.It Fl 1
+Print a single plain-text snapshot and exit (automatically enabled when
+standard output is not a terminal).
+.It Fl a
+Trigger a live
+.Va hw.corvN.ldn_audit
+.Pq SCB Li 0x1C2A
+hardware parity check before sampling telemetry.
+.It Fl d Ar corvN
+Select adapter instance
+.Pq default Li corv0 .
+.It Fl i Ar seconds
+Refresh interval in seconds
+.Pq default Li 1 .
+.It Fl m
+Disable ANSI color/intensity escape sequences.
+.It Fl n Ar count
+Exit after
+.Ar count
+refreshes.
+.It Fl -demo
+Render simulated Corvette Rev 0x77 dual-bus telemetry for testing without
+attached MCA hardware.
+.El
+.Sh INTERACTIVE COMMANDS
+When running interactively on a terminal, the following single-key commands
+are active:
+.Bl -tag -width "Space" -compact
+.It Ic q
+Quit
+.Nm
+and restore terminal settings.
+.It Ic a
+Issue
+.Va hw.corvN.ldn_audit
+.Pq Standard SCB Li 0x1C2A No on LDN Li 0xF
+to refresh all 15 hardware LDN entries and verify parity.
+.It Ic s
+Toggle
+.Va hw.corvN.nosync
+.Pq clears cached firmware SDTR state via Li 0x040C .
+.It Ic + / Ic -
+Increase or decrease
+.Va hw.corvN.pacing
+in 5% increments
+.Pq Li 25\(en100% , Immediate Command Li 0x040D .
+.It Ic d
+Toggle
+.Va hw.corvN.debug
+.Pq verbose POS/TSB and SCB Li 0x07 No logging .
+.It Ic r
+Refresh immediately.
+.El
+.Sh SEE ALSO
+.Xr vmstat 1 ,
+.Xr corv 4 ,
+.Xr mca 4 ,
+.Xr scsictl 8 ,
+.Xr sysctl 8
