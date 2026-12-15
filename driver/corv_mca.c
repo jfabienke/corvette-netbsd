@@ -21,6 +21,9 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/endian.h>
 #include <sys/intr.h>
 #include <sys/mutex.h>
+#ifdef _KERNEL
+#include <sys/sysctl.h>
+#endif
 
 #include <dev/scsipi/scsi_all.h>
 #include <dev/scsipi/scsipi_all.h>
@@ -37,6 +40,11 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #define CORV_MAX_XFER		(64 * 1024)
 #define CORV_CMD_TIMEOUT_US	500000
 #define CORV_ABORT_TIMEOUT_MS	2000
+
+/* Optional cf_flags (kernel config or userconf) */
+#define CORV_FLAG_NOSYNC	0x01	/* Force CORV_CMD_NO_SYNC (async) */
+#define CORV_FLAG_NODISCON	0x02	/* Force CORV_CMD_NO_DISCONNECT */
+#define CORV_FLAG_DEBUG		0x04	/* Enable verbose POS/TSB logging */
 
 struct corv_softc;
 
@@ -91,10 +99,17 @@ struct corv_softc {
 	uint16_t		 sc_mca_id;
 	bool			 sc_is_corvette;
 	bool			 sc_is_32bit_slot;
+	bool			 sc_nosync;	/* Force CORV_CMD_NO_SYNC */
+	bool			 sc_nodiscon;	/* Force CORV_CMD_NO_DISCONNECT */
+	bool			 sc_debug;	/* Verbose POS/TSB logging */
+	uint16_t		 sc_target_nosync; /* Per-target sync-off mask */
 	int			 sc_nbus;
 	int			 sc_ntargets;
 	int			 sc_adapter_id;
 	int			 sc_irq;
+#ifdef _KERNEL
+	struct sysctllog	*sc_clog;
+#endif
 
 	/* DMA control pool */
 	bus_dmamap_t		 sc_pool_map;
@@ -125,6 +140,7 @@ struct corv_softc {
 
 static int	corv_mca_match(device_t, cfdata_t, void *);
 static void	corv_mca_attach(device_t, device_t, void *);
+static bool	corv_shutdown(device_t, int);
 static int	corv_intr(void *);
 static int	corv_intr_locked(struct corv_softc *, uint8_t *);
 static void	corv_timeout(void *);
@@ -533,8 +549,8 @@ corv_get_pos_info(struct corv_softc *sc)
 	header_ok = (pi->pos_2 != 0xff && (pi->pos_2 & CORV_POS2_ENABLE) != 0 &&
 	    conn != 0xffff &&
 	    pi->num_luns > 0 && pi->num_luns <= 8 &&
-	    pi->num_puns >= 8 && pi->num_puns <= 16 &&
-	    pi->num_ldns > 0 && pi->num_ldns <= CORV_LDN_MAX);
+	    pi->num_puns >= 7 && pi->num_puns <= 16 &&
+	    pi->num_ldns > 0 && pi->num_ldns <= (CORV_LDN_MAX + 1));
 
 	if (header_ok && (conn & 0xf000) == 0) {
 		sc->sc_is_32bit_slot = true;
@@ -569,14 +585,14 @@ corv_get_pos_info(struct corv_softc *sc)
 		sc->sc_nbus = 1;
 	}
 
-#ifdef SCSIDEBUG
-	aprint_normal_dev(sc->sc_dev,
-	    "GET_POS_INFO: id=0x%04x irq=%u pos4b=0x%02x puns=%u luns=%u "
-	    "ldns=%u buses=%u conn=%u-bit\n",
-	    pos_id, pi->int_level, pi->pos_4b, pi->num_puns,
-	    pi->num_luns, pi->num_ldns, le16toh(pi->num_bus),
-	    sc->sc_is_32bit_slot ? 32 : 16);
-#endif
+	if (sc->sc_debug) {
+		aprint_normal_dev(sc->sc_dev,
+		    "GET_POS_INFO: id=0x%04x irq=%u pos4b=0x%02x puns=%u luns=%u "
+		    "ldns=%u buses=%u conn=%u-bit\n",
+		    pos_id, pi->int_level, pi->pos_4b, pi->num_puns,
+		    pi->num_luns, pi->num_ldns, le16toh(pi->num_bus),
+		    sc->sc_is_32bit_slot ? 32 : 16);
+	}
 	return 0;
 }
 
@@ -752,11 +768,76 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 	return lru_idx;
 }
 
+#ifdef _KERNEL
+static void
+corv_sysctl_setup(struct corv_softc *sc)
+{
+	const struct sysctlnode *node = NULL;
+	int root_num;
+
+	if (sysctl_createv(&sc->sc_clog, 0, NULL, &node,
+	    CTLFLAG_PERMANENT, CTLTYPE_NODE, device_xname(sc->sc_dev),
+	    SYSCTL_DESCR("IBM Corvette MCA SCSI adapter controls"),
+	    NULL, 0, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL) != 0)
+		return;
+
+	root_num = node->sysctl_num;
+	(void)sysctl_createv(&sc->sc_clog, 0, NULL, NULL,
+	    CTLFLAG_READWRITE, CTLTYPE_BOOL, "debug",
+	    SYSCTL_DESCR("Enable verbose POS/TSB diagnostic logging"),
+	    NULL, 0, &sc->sc_debug, 0, CTL_HW, root_num, CTL_CREATE, CTL_EOL);
+	(void)sysctl_createv(&sc->sc_clog, 0, NULL, NULL,
+	    CTLFLAG_READWRITE, CTLTYPE_BOOL, "nosync",
+	    SYSCTL_DESCR("Force asynchronous SCSI transfers (CORV_CMD_NO_SYNC)"),
+	    NULL, 0, &sc->sc_nosync, 0, CTL_HW, root_num, CTL_CREATE, CTL_EOL);
+	(void)sysctl_createv(&sc->sc_clog, 0, NULL, NULL,
+	    CTLFLAG_READWRITE, CTLTYPE_BOOL, "nodisconnect",
+	    SYSCTL_DESCR("Disable SCSI disconnect (CORV_CMD_NO_DISCONNECT)"),
+	    NULL, 0, &sc->sc_nodiscon, 0, CTL_HW, root_num, CTL_CREATE,
+	    CTL_EOL);
+}
+#endif
+
+static bool
+corv_shutdown(device_t self, int how)
+{
+	struct corv_softc *sc = device_private(self);
+	int wait_ms, i;
+
+	(void)how;
+	mutex_enter(&sc->sc_lock);
+	if (sc->sc_offline) {
+		mutex_exit(&sc->sc_lock);
+		return true;
+	}
+
+	/* Wait briefly for in-flight transfers to drain before halting DMA */
+	for (wait_ms = 0; wait_ms < 500 && sc->sc_active_count > 0 &&
+	    !sc->sc_offline; wait_ms++) {
+		(void)corv_intr_locked(sc, NULL);
+		delay(1000);
+	}
+
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		if (sc->sc_ccbs[i].ccb_armed) {
+			(void)callout_stop(&sc->sc_ccbs[i].ccb_timeout);
+			sc->sc_ccbs[i].ccb_armed = false;
+		}
+	}
+
+	/* Disable bus-master DMA and adapter interrupts across reboot/halt */
+	corv_write_1(sc, CORV_REG_BCR, 0);
+	sc->sc_offline = true;
+	mutex_exit(&sc->sc_lock);
+	return true;
+}
+
 static void
 corv_mca_attach(device_t parent, device_t self, void *aux)
 {
 	struct mca_attach_args *ma = aux;
 	struct corv_softc *sc = device_private(self);
+	int flags = device_cfdata(self)->cf_flags;
 	bus_addr_t iobase;
 	int io_idx, rseg = 0, i, nccbs = 0, err;
 	bool io_mapped = false, pool_alloc = false, pool_mapped = false;
@@ -770,6 +851,13 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	sc->sc_slot = ma->ma_slot;
 	sc->sc_mca_id = ma->ma_id;
 	sc->sc_is_corvette = (ma->ma_id == MCA_PRODUCT_IBM_SCSI2_FW);
+	sc->sc_nosync = (flags & CORV_FLAG_NOSYNC) != 0;
+	sc->sc_nodiscon = (flags & CORV_FLAG_NODISCON) != 0;
+#ifdef SCSIDEBUG
+	sc->sc_debug = true;
+#else
+	sc->sc_debug = (flags & CORV_FLAG_DEBUG) != 0;
+#endif
 	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_BIO);
 
 	io_idx = (ma->ma_pos[2] & CORV_POS2_IO_MASK) >> CORV_POS2_IO_SHIFT;
@@ -924,6 +1012,18 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 
 	corv_write_1(sc, CORV_REG_BCR,
 	    CORV_BCR_ENABLE_DMA | CORV_BCR_ENABLE_INTR);
+
+	if (sc->sc_nosync || sc->sc_nodiscon) {
+		aprint_normal_dev(self, "quirk flags:%s%s\n",
+		    sc->sc_nosync ? " nosync" : "",
+		    sc->sc_nodiscon ? " nodisconnect" : "");
+	}
+
+	if (!pmf_device_register1(self, NULL, NULL, corv_shutdown))
+		aprint_error_dev(self, "couldn't establish power handler\n");
+#ifdef _KERNEL
+	corv_sysctl_setup(sc);
+#endif
 
 	/* Wire up scsipi(9) adapter & single verified channel */
 	sc->sc_adapter.adapt_dev = self;
@@ -1081,7 +1181,14 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 		if (xs->xs_control & XS_CTL_DATA_IN)
 			enable |= CORV_ENA_READ_CTRL;
 
-		scb->scb_cmd = htole16(CORV_CMD_OTHER_SCSI);
+		uint16_t cmd = CORV_CMD_OTHER_SCSI;
+		if (sc->sc_nosync ||
+		    (sc->sc_target_nosync & (1U << periph->periph_target)))
+			cmd |= CORV_CMD_NO_SYNC;
+		if (sc->sc_nodiscon)
+			cmd |= CORV_CMD_NO_DISCONNECT;
+
+		scb->scb_cmd = htole16(cmd);
 		scb->scb_u1.cdb_len = htole32((uint32_t)xs->cmdlen);
 		memcpy(scb->scb_u2.cdb, xs->cmd, xs->cmdlen);
 
@@ -1235,8 +1342,32 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 		break;
 
 	case ADAPTER_REQ_GROW_RESOURCES:
-	case ADAPTER_REQ_SET_XFER_MODE:
 		break;
+
+	case ADAPTER_REQ_SET_XFER_MODE: {
+		struct scsipi_xfer_mode *xm = arg;
+
+		if (xm == NULL || xm->xm_target < 0 ||
+		    xm->xm_target >= sc->sc_ntargets)
+			break;
+
+		mutex_enter(&sc->sc_lock);
+		if (sc->sc_nosync || !(xm->xm_mode & PERIPH_CAP_SYNC)) {
+			sc->sc_target_nosync |= (uint16_t)(1U << xm->xm_target);
+			xm->xm_mode &= ~PERIPH_CAP_SYNC;
+			xm->xm_period = 0;
+			xm->xm_offset = 0;
+		} else {
+			sc->sc_target_nosync &=
+			    (uint16_t)~(1U << xm->xm_target);
+		}
+		if (!sc->sc_is_corvette)
+			xm->xm_mode &= ~PERIPH_CAP_WIDE16;
+		mutex_exit(&sc->sc_lock);
+
+		scsipi_async_event(chan, ASYNC_EVENT_XFER_MODE, xm);
+		break;
+	}
 	}
 }
 
@@ -1385,16 +1516,26 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 		default:
 			xs->status = tsb->tsb_dev_status;
 			xs->resid = (int)resid;
-#ifdef SCSIDEBUG
-			aprint_verbose_dev(sc->sc_dev,
-			    "TSB err ldn=%u evt=0x%02x end=0x%04x "
-			    "dev_st=0x%02x cmd_st=0x%02x dev_err=0x%02x "
-			    "cmd_err=0x%02x resid=%u\n",
-			    ldn, event, le16toh(tsb->tsb_end_status),
-			    tsb->tsb_dev_status, tsb->tsb_cmd_status,
-			    tsb->tsb_dev_error, tsb->tsb_cmd_error, resid);
-#endif
-			if (xs->status == SCSI_CHECK) {
+			if (sc->sc_debug) {
+				aprint_verbose_dev(sc->sc_dev,
+				    "TSB err ldn=%u evt=0x%02x end=0x%04x "
+				    "dev_st=0x%02x cmd_st=0x%02x dev_err=0x%02x "
+				    "cmd_err=0x%02x resid=%u\n",
+				    ldn, event, le16toh(tsb->tsb_end_status),
+				    tsb->tsb_dev_status, tsb->tsb_cmd_status,
+				    tsb->tsb_dev_error, tsb->tsb_cmd_error,
+				    resid);
+			}
+			if (tsb->tsb_dev_error == 0x10 ||
+			    tsb->tsb_cmd_error == 0x10) {
+				/*
+				 * Selection timeout: IBM Spock/Corvette TSB
+				 * reports 0x10 in dev_error (and may also set
+				 * dev_status=0x02); classify before SCSI_CHECK.
+				 */
+				xs->status = SCSI_OK;
+				xs->error = XS_SELTIMEOUT;
+			} else if (xs->status == SCSI_CHECK) {
 				/*
 				 * NetBSD scsipi(9) requires XS_BUSY +
 				 * SCSI_CHECK to trigger REQUEST SENSE.
@@ -1403,8 +1544,6 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 			} else if (xs->status == SCSI_BUSY ||
 			    xs->status == SCSI_QUEUE_FULL) {
 				xs->error = XS_BUSY;
-			} else if (tsb->tsb_cmd_error == 0x10) {
-				xs->error = XS_SELTIMEOUT;
 			} else {
 				xs->error = XS_DRIVER_STUFFUP;
 			}

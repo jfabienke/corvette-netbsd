@@ -55,7 +55,8 @@ static inline unsigned int uimax(unsigned int a, unsigned int b) { return a > b 
 static inline int mstohz(int ms) { return ms; }
 
 typedef void *device_t;
-typedef void *cfdata_t;
+struct cfdata { int cf_flags; };
+typedef struct cfdata *cfdata_t;
 typedef int bus_space_tag_t;
 typedef int bus_space_handle_t;
 typedef uintptr_t bus_addr_t;
@@ -141,6 +142,17 @@ struct scsipi_periph {
 	int periph_target;
 	int periph_lun;
 };
+#define PERIPH_CAP_SYNC		0x0008
+#define PERIPH_CAP_WIDE16	0x0010
+#define ASYNC_EVENT_XFER_MODE	1
+
+struct scsipi_xfer_mode {
+	int xm_target;
+	int xm_mode;
+	int xm_period;
+	int xm_offset;
+};
+
 struct scsipi_xfer {
 	struct scsipi_periph *xs_periph;
 	int xs_control;
@@ -206,8 +218,18 @@ hw_reset_state(void)
 }
 
 static void *g_dev_priv;
+static struct cfdata g_cfdata;
+static int g_async_events;
 static void *device_private(device_t d) { (void)d; return g_dev_priv; }
+static cfdata_t device_cfdata(device_t d) { (void)d; return &g_cfdata; }
 static const char *device_xname(device_t d) { (void)d; return "corv0"; }
+static bool pmf_device_register1(device_t d, bool (*s)(device_t, const void *),
+    bool (*r)(device_t, const void *), bool (*sh)(device_t, int)) {
+	(void)d; (void)s; (void)r; (void)sh; return true;
+}
+static void scsipi_async_event(struct scsipi_channel *c, int ev, void *arg) {
+	(void)c; (void)ev; (void)arg; g_async_events++;
+}
 static void __attribute__((noreturn)) panic(const char *fmt, ...) {
 	(void)fmt;
 	g_hw.panic_count++;
@@ -604,11 +626,25 @@ main(void)
 
 	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
 	pool.tsb[0].tsb_dev_status = SCSI_CHECK;
+	pool.tsb[0].tsb_dev_error = 0x00;
+	pool.tsb[0].tsb_cmd_error = 0x00;
 	pool.tsb[0].tsb_residual = 128;
 	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
 	assert(corv_intr(&sc) == 1);
 	assert(xs.status == SCSI_CHECK && xs.error == XS_BUSY && xs.resid == 128);
-	printf("[PASS] T7: Oversized 16B CDB rejected; SCSI_CHECK -> XS_BUSY (resid=128)\n");
+
+	/* IBM Spock/Corvette selection timeout sets dev_error=0x10 alongside dev_status=0x02 */
+	xs.error = 0;
+	xs.status = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_dev_status = SCSI_CHECK;
+	pool.tsb[0].tsb_dev_error = 0x10;
+	pool.tsb[0].tsb_cmd_error = 0x00;
+	pool.tsb[0].tsb_residual = 512;
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.status == SCSI_OK && xs.error == XS_SELTIMEOUT);
+	printf("[PASS] T7: Oversized 16B CDB rejected; SCSI_CHECK->XS_BUSY; dev_err=0x10->XS_SELTIMEOUT\n");
 
 	/* ---- T8 (Review #5 & #7): Stale callout drain + short-transfer residual ---- */
 	hw_reset_state();
@@ -874,6 +910,68 @@ main(void)
 	assert(sc.sc_is_32bit_slot);
 	printf("[PASS] T18 (R14): Truncated/invalid GET_POS_INFO retains 24-bit DMA; complete 32-bit enables it\n");
 
-	printf("ALL 19 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T19: NO_SYNC / NO_DISCONNECT flags & ADAPTER_REQ_SET_XFER_MODE ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	sc.sc_ntargets = 16;
+	g_hw.auto_imm_ack = true;
+
+	/* Default: neither NO_SYNC nor NO_DISCONNECT set */
+	xs.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(le16toh(pool.scb[0].scb_cmd) == CORV_CMD_OTHER_SCSI);
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+
+	/* Per-target SET_XFER_MODE disabling sync on target 4 -> CORV_CMD_NO_SYNC */
+	struct scsipi_xfer_mode xm;
+	memset(&xm, 0, sizeof(xm));
+	xm.xm_target = 4;
+	xm.xm_mode = PERIPH_CAP_WIDE16; /* PERIPH_CAP_SYNC clear */
+	g_async_events = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_SET_XFER_MODE, &xm);
+	assert(g_async_events == 1 && (xm.xm_mode & PERIPH_CAP_SYNC) == 0);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(le16toh(pool.scb[0].scb_cmd) ==
+	    (CORV_CMD_OTHER_SCSI | CORV_CMD_NO_SYNC));
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+
+	/* Global sc_nosync + sc_nodiscon -> both flags OR'd and SET_XFER_MODE clamps sync */
+	sc.sc_nosync = true;
+	sc.sc_nodiscon = true;
+	xm.xm_mode = PERIPH_CAP_SYNC | PERIPH_CAP_WIDE16;
+	xm.xm_period = 25;
+	xm.xm_offset = 15;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_SET_XFER_MODE, &xm);
+	assert((xm.xm_mode & PERIPH_CAP_SYNC) == 0 && xm.xm_period == 0 && xm.xm_offset == 0);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(le16toh(pool.scb[0].scb_cmd) ==
+	    (CORV_CMD_OTHER_SCSI | CORV_CMD_NO_SYNC | CORV_CMD_NO_DISCONNECT));
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	printf("[PASS] T19: CORV_CMD_NO_SYNC/NO_DISCONNECT flags & SET_XFER_MODE verified\n");
+
+	/* ---- T20: pmf corv_shutdown() drains active I/O, disables BCR DMA/IRQ, offlines HBA ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	g_hw.bcr = CORV_BCR_ENABLE_DMA | CORV_BCR_ENABLE_INTR;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(sc.sc_active_count == 1 && sc.sc_ccbs[0].ccb_armed);
+	/* Queue completion so shutdown drains it cleanly before halting BCR */
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_shutdown(sc.sc_dev, 0) == true);
+	assert(sc.sc_active_count == 0 && sc.sc_offline && g_hw.bcr == 0);
+	assert(!sc.sc_ccbs[0].ccb_armed);
+	/* Subsequent requests rejected cleanly after shutdown */
+	xs.error = 0;
+	g_hw.done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(g_hw.done_count == 1 && xs.error == XS_DRIVER_STUFFUP);
+	printf("[PASS] T20: pmf corv_shutdown() drains I/O, disables BCR DMA/IRQ, and offlines HBA\n");
+
+	printf("ALL 21 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

@@ -3,14 +3,14 @@
 .\" Copyright (c) 2026 The NetBSD Foundation, Inc.
 .\" All rights reserved.
 .\"
-.Dd December 14, 2026
+.Dd December 15, 2026
 .Dt CORV 4
 .Os
 .Sh NAME
 .Nm corv
 .Nd IBM PS/2 SCSI-2 Fast/Wide Adapter/A (Corvette) MCA SCSI host adapter
 .Sh SYNOPSIS
-.Cd "corv* at mca? slot ?"
+.Cd "corv* at mca? slot ? flags 0x00"
 .Cd "scsibus* at corv?"
 .Sh DESCRIPTION
 The
@@ -19,10 +19,8 @@ driver provides support for the IBM PS/2 SCSI-2 Fast/Wide Adapter/A
 .Pq codenamed Dq Corvette , MCA ID Li 0x8EFC ,
 the IBM SCSI-2 Differential Fast/Wide Adapter/A
 .Pq Dq Corvette Turbo ,
-and integrated planar implementations on PS/2 Model 9585-K/N and RS/6000
-7012 systems.
-For Stage 1 emulation bring-up, it also matches the IBM PS/2 SCSI Adapter
-w/cache
+and integrated planar implementations on PS/2 Model 9585-K/N systems.
+It also matches the IBM PS/2 SCSI Adapter w/cache
 .Pq Dq Spock , Li 0x8EFF
 and IBM PS/2 SCSI Adapter
 .Pq Li 0x8EFE .
@@ -30,45 +28,78 @@ and IBM PS/2 SCSI Adapter
 Key hardware and driver features include:
 .Bl -bullet -compact
 .It
-32-bit MCA bus-master DMA with endian-safe little-endian SCB/TSB/SGE
-structures for both
-.Tn i386
-and big-endian
-.Tn rs6000
-hosts.
+32-bit MCA bus-master zero-copy DMA
+.Pq Li mca32_bus_dma_tag
+on validated 32-bit MCA slots with 32 scatter-gather segments per LDN, falling
+back conservatively to 24-bit bounce-safe DMA on 16-bit slots, Spock adapters,
+or incomplete
+.Dv GET_POS_INFO
+responses.
 .It
-Dynamic 15-entry Logical Device Number (LDN) LRU cache mapping up to 30
-Wide/Dual-Bus targets across LDNs
+Dynamic 15-entry Logical Device Number (LDN) LRU cache mapping up to 16 Wide
+targets across LDNs
 .Li 0x0\(en0xE
 via
 .Dv IM_ASSIGN_IMM_CMD
 .Pq Li 0x040E .
-.It
-Automatic detection of Separate (dual-channel) vs. Combined bus mode from
-extended POS and
-.Dv IM_GET_POS_INFO
-.Pq Li 0x1C0A .
 .It
 Serialization of 1-, 2-, and 3-byte write transfers to mitigate the
 Corvette concurrent short-write hardware erratum.
 .It
 Per-command callout timeout recovery via
 .Dv IM_ABORT_IMM_CMD
-.Pq Li 0x040F .
+.Pq Li 0x040F
+with hardware reset and MCA POS2 slot-isolation escalation.
+.It
+Clean
+.Xr pmf 9
+shutdown quiesce disabling bus-master DMA and interrupts across reboot.
 .El
-.Sh DIAGNOSTICS
-When compiled with
-.Cd options SCSIDEBUG ,
-the driver logs the raw
+.Sh CONFIGURATION FLAGS
+The following optional
+.Va flags
+bits may be set in the kernel configuration or via
+.Xr userconf 4 :
+.Bl -tag -width "0x04" -compact
+.It Li 0x01
+Force asynchronous SCSI transfers by setting
+.Dv CORV_CMD_NO_SYNC
+.Pq Li 0x0040
+on all SCB commands.
+.It Li 0x02
+Disable SCSI disconnect/reconnect by setting
+.Dv CORV_CMD_NO_DISCONNECT
+.Pq Li 0x0080
+on all SCB commands.
+.It Li 0x04
+Enable verbose
 .Dv GET_POS_INFO
-adapter summary during attachment and full Termination Status Block (TSB)
-fields on any SCSI command failure.
+and Termination Status Block (TSB) diagnostic logging at attach time.
+.El
+.Sh SYSCTL VARIABLES
+Each attached instance creates read-write
+.Xr sysctl 8
+controls under
+.Va hw.corvN :
+.Bl -tag -width "hw.corvN.nodisconnect" -compact
+.It Va hw.corvN.debug
+Toggle verbose POS/TSB diagnostic logging at runtime (defaults to
+.Li 1
+when compiled with
+.Cd options SCSIDEBUG ) .
+.It Va hw.corvN.nosync
+Toggle forced asynchronous SCSI transfers at runtime.
+.It Va hw.corvN.nodisconnect
+Toggle disabled SCSI disconnect/reconnect at runtime.
+.El
 .Sh SEE ALSO
 .Xr aha 4 ,
 .Xr esp 4 ,
 .Xr intro 4 ,
 .Xr mca 4 ,
-.Xr scsi 4
+.Xr scsi 4 ,
+.Xr sysctl 8 ,
+.Xr userconf 4
 .Sh HISTORY
 The
 .Nm

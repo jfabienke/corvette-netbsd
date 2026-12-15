@@ -74,7 +74,8 @@ static inline unsigned int uimax(unsigned int a, unsigned int b) { return a > b 
 static inline int mstohz(int ms) { return ms; }
 
 typedef void *device_t;
-typedef void *cfdata_t;
+struct cfdata { int cf_flags; };
+typedef struct cfdata *cfdata_t;
 typedef int bus_space_tag_t;
 typedef int bus_space_handle_t;
 typedef uintptr_t bus_addr_t;
@@ -160,6 +161,17 @@ struct scsipi_periph {
 	int periph_target;
 	int periph_lun;
 };
+#define PERIPH_CAP_SYNC		0x0008
+#define PERIPH_CAP_WIDE16	0x0010
+#define ASYNC_EVENT_XFER_MODE	1
+
+struct scsipi_xfer_mode {
+	int xm_target;
+	int xm_mode;
+	int xm_period;
+	int xm_offset;
+};
+
 struct scsipi_xfer {
 	struct scsipi_periph *xs_periph;
 	int xs_control;
@@ -174,13 +186,23 @@ struct scsipi_xfer {
 };
 
 static void *g_dev_priv;
+static struct cfdata g_cfdata;
 static int g_done_count;
+static int g_scsipi_async_events;
 static bool g_step_timer_on_delay;
 static bool g_force_17seg_sg;
 static size_t g_pool_ram_cursor;
 
 static void *device_private(device_t d) { (void)d; return g_dev_priv; }
+static cfdata_t device_cfdata(device_t d) { (void)d; return &g_cfdata; }
 static const char *device_xname(device_t d) { (void)d; return "corv0"; }
+static bool pmf_device_register1(device_t d, bool (*s)(device_t, const void *),
+    bool (*r)(device_t, const void *), bool (*sh)(device_t, int)) {
+	(void)d; (void)s; (void)r; (void)sh; return true;
+}
+static void scsipi_async_event(struct scsipi_channel *c, int ev, void *arg) {
+	(void)c; (void)ev; (void)arg; g_scsipi_async_events++;
+}
 static void __attribute__((noreturn)) panic(const char *fmt, ...) {
 	(void)fmt;
 	abort();

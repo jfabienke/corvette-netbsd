@@ -133,6 +133,7 @@ typedef struct {
     int        lun;
     int        mapped;
     int        active;
+    int        hung;
     int        pending_target;
     int        pending_lun;
     uint32_t   pending_scb_addr;
@@ -164,9 +165,11 @@ typedef struct {
     pc_timer_t       callback_timer;
 
     /* Fault-injection toggles */
-    int fault_erratum_trap;
-    int fault_check_cond;
-    int fault_busy;
+    int      fault_erratum_trap;
+    int      fault_check_cond;
+    int      fault_busy;
+    int      fault_inject_live;
+    uint32_t fault_t4_io_count;
 } corvette_t;
 
 static void
@@ -282,6 +285,29 @@ corv_complete_ldn(corvette_t *c, int ldn)
         c->active_count--;
 
     uint32_t requested = corv_calc_payload_len(scb);
+
+    if (c->fault_inject_live && target == 4 &&
+        (scb->u2.cdb[0] == 0x08 || scb->u2.cdb[0] == 0x0a ||
+         scb->u2.cdb[0] == 0x28 || scb->u2.cdb[0] == 0x2a)) {
+        if (c->fault_t4_io_count == 8) {
+            pclog("CORVETTE FAULT INJECT: one-shot SCSI_BUSY on target 4 (ldn %d)\n", ldn);
+            tsb.dev_status = 0x08; /* SCSI_BUSY */
+            tsb.residual_byte_count = requested;
+            if (scb->tsb_addr)
+                dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+            corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
+            return;
+        }
+        if (c->fault_t4_io_count == 12) {
+            pclog("CORVETTE FAULT INJECT: one-shot CHECK CONDITION on target 4 (ldn %d)\n", ldn);
+            tsb.dev_status = 0x02; /* SCSI_CHECK */
+            tsb.residual_byte_count = requested;
+            if (scb->tsb_addr)
+                dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+            corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
+            return;
+        }
+    }
 
     if (c->fault_busy) {
         tsb.dev_status = 0x08; /* SCSI_BUSY */
@@ -401,16 +427,24 @@ corv_timer_callback(void *priv)
         return;
     }
 
+    int runnable = 0;
     for (int n = 0; n < CORV_LDN_MAX; n++) {
         int i = (c->next_ldn + n) % CORV_LDN_MAX;
-        if (c->ldn[i].active) {
+        if (c->ldn[i].active && !c->ldn[i].hung) {
             c->next_ldn = (i + 1) % CORV_LDN_MAX;
             corv_complete_ldn(c, i);
             break;
         }
     }
 
-    if (c->active_count > 0 && (c->pos_regs[2] & 0x01) &&
+    for (int i = 0; i < CORV_LDN_MAX; i++) {
+        if (c->ldn[i].active && !c->ldn[i].hung) {
+            runnable = 1;
+            break;
+        }
+    }
+
+    if (runnable && (c->pos_regs[2] & 0x01) &&
         (c->basic_ctrl & CTRL_DMA_ENA))
         timer_advance_u64(&c->callback_timer, 50 * TIMER_USEC);
     else
@@ -483,13 +517,31 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
     }
 
     /* Queue SCB asynchronously so concurrent in-flight SCBs & ABORT work */
+    int had_runnable = 0;
+    for (int i = 0; i < CORV_LDN_MAX; i++) {
+        if (c->ldn[i].active && !c->ldn[i].hung) {
+            had_runnable = 1;
+            break;
+        }
+    }
     c->ldn[ldn].pending_scb = scb;
     c->ldn[ldn].pending_scb_addr = scb_addr;
     c->ldn[ldn].pending_target = c->ldn[ldn].target;
     c->ldn[ldn].pending_lun = c->ldn[ldn].lun;
     c->ldn[ldn].active = 1;
+    c->ldn[ldn].hung = 0;
+    if (c->fault_inject_live && c->ldn[ldn].target == 4 &&
+        (scb.u2.cdb[0] == 0x08 || scb.u2.cdb[0] == 0x0a ||
+         scb.u2.cdb[0] == 0x28 || scb.u2.cdb[0] == 0x2a)) {
+        c->fault_t4_io_count++;
+        if (c->fault_t4_io_count == 16) {
+            c->ldn[ldn].hung = 1;
+            pclog("CORVETTE FAULT INJECT: one-shot TIMEOUT hang on target 4 (ldn %d, awaiting ABORT)\n",
+                  ldn);
+        }
+    }
     c->active_count++;
-    if (c->active_count == 1)
+    if (!c->ldn[ldn].hung && !had_runnable)
         timer_set_delay_u64(&c->callback_timer, 50 * TIMER_USEC);
 }
 
@@ -554,7 +606,10 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                     }
                 } else if (cmd == CMD_ABORT) {
                     if (ldn < CORV_LDN_MAX && c->ldn[ldn].active) {
+                        if (c->ldn[ldn].hung)
+                            pclog("CORVETTE FAULT INJECT: ABORT received on hung LDN %d\n", ldn);
                         c->ldn[ldn].active = 0;
+                        c->ldn[ldn].hung = 0;
                         if (c->active_count > 0)
                             c->active_count--;
                         if (c->active_count == 0)
@@ -743,6 +798,9 @@ corv_init(const device_t *info)
     c->adapter_id = 7;
     c->separate_bus = 1;
     c->fault_erratum_trap = 1;
+    const char *fi = getenv("CORV_FAULT_INJECT");
+    if (fi && fi[0] == '1')
+        c->fault_inject_live = 1;
 
     c->pos_regs[0] = 0xfc; /* MCA ID 0x8EFC */
     c->pos_regs[1] = 0x8e;
