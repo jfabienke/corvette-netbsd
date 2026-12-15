@@ -1228,12 +1228,101 @@ main(void)
 	assert(emu_irq_asserted() == 0);
 	printf("[PASS] I18 (Tier 3): Live pacing=50, fw_timeout=120 & SCB 0x2A LDN audit (0 parity + drift detection)\n");
 
+	/* ---- I19 (H2): Live post-HW-reset restoration of pacing=50 & fw_timeout=180 + SET_XFER_MODE sync clear ---- */
+	mutex_enter(&sc.sc_lock);
+	assert(corv_set_fw_timeout_locked(&sc, 180) == 0);
+	assert(sc.sc_pacing == 50 && sc.sc_fw_timeout == 180);
+	corv_hba_reset_locked(&sc, CORV_LDN_HBA); /* Forces BCR HW Reset + restore */
+	mutex_exit(&sc.sc_lock);
+	assert(!sc.sc_offline && sc.sc_pacing == 50 && emu_get_pacing_factor() == 50);
+	assert(sc.sc_fw_timeout == 180 && emu_get_global_timeout() == 180);
+
+	/* Establish sync on Target 4, then verify SET_XFER_MODE async clears sync_negotiated live */
+	buf_a = emu_ram_base() + 0x1020800;
+	buf_b = emu_ram_base() + 0x1040800;
+	memset(&xs_low, 0, sizeof(xs_low));
+	xs_low.xs_periph = &p4;
+	xs_low.xs_control = XS_CTL_DATA_IN;
+	xs_low.cmdlen = 10;
+	xs_low.cmd[0] = 0x28;
+	xs_low.cmd[8] = 1;
+	xs_low.data = buf_a;
+	xs_low.datalen = 512;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	drive_async_completion(&sc);
+	assert(emu_get_sync_negotiated(0, 4) == 1);
+
+	struct scsipi_xfer_mode xm_async;
+	memset(&xm_async, 0, sizeof(xm_async));
+	xm_async.xm_target = 4;
+	xm_async.xm_mode = PERIPH_CAP_WIDE16; /* PERIPH_CAP_SYNC clear */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_SET_XFER_MODE, &xm_async);
+	assert(emu_get_sync_negotiated(0, 4) == 0);
+	xm_async.xm_mode = PERIPH_CAP_SYNC | PERIPH_CAP_WIDE16;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_SET_XFER_MODE, &xm_async);
+	printf("[PASS] I19 (H2): Live post-HW-reset pacing=50/fw_timeout=180 restore & SET_XFER_MODE sync clear\n");
+
+	/* ---- I20 (H3a/H4a): Queued CHECK CONDITION racing ABORT preserves peer & Phase 2 CMD_RESET drops on race ---- */
+	uint32_t gen_pre = sc.sc_reset_gen;
+	memset(&xs_high, 0, sizeof(xs_high));
+	xs_high.xs_periph = &p11;
+	xs_high.xs_control = XS_CTL_DATA_IN;
+	xs_high.cmdlen = 10;
+	xs_high.cmd[0] = 0x28;
+	xs_high.cmd[8] = 1;
+	xs_high.data = buf_b;
+	xs_high.datalen = 512;
+
+	emu_set_fault_check_cond(1);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_high); /* LDN 1 */
+	emu_step_timer(); /* 0xC1 CHECK CONDITION in ISR */
+	emu_set_fault_check_cond(0);
+
+	xs_low.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);  /* LDN 0 active peer */
+	corv_timeout(&sc.sc_ccbs[1]); /* Races 0xC1 */
+	assert(corv_intr(&sc) == 1);
+	assert(xs_high.error == XS_BUSY && xs_high.status == SCSI_CHECK);
+	assert(sc.sc_reset_gen == gen_pre && sc.sc_ldn[0].ldn_busy);
+	drive_async_completion(&sc);
+	assert(xs_low.error == XS_NOERROR && !sc.sc_ldn[0].ldn_busy);
+
+	/* Phase 2 CMD_RESET racing queued 0x11 leaves zero trailing 0xA1 for reused LDN */
+	xs_low.error = 0;
+	xs_high.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);  /* LDN 0 */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_high); /* LDN 1 */
+	emu_set_ldn_hung(1, 1);
+	emu_set_fault_ignore_abort(1);
+	corv_timeout(&sc.sc_ccbs[1]); /* Phase 1 ABORT ignored */
+	emu_set_ldn_hung(1, 0);
+	emu_step_timer();
+	emu_step_timer();
+	corv_timeout(&sc.sc_ccbs[1]); /* Phase 2 CMD_RESET dropped because 0x11 is queued */
+	while (emu_irq_asserted() > 0)
+		assert(corv_intr(&sc) == 1);
+	assert(!sc.sc_ldn[0].ldn_busy && !sc.sc_ldn[1].ldn_busy);
+
+	/* Reuse LDN 1 with hung target: DMA map MUST remain loaded (no stale 0xA1!) */
+	xs_high.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_high);
+	emu_set_ldn_hung(1, 1);
+	corv_timeout(&sc.sc_ccbs[1]); /* Phase 1 ABORT ignored */
+	assert(corv_intr(&sc) == 0);
+	assert(sc.sc_ldn[1].ldn_busy && sc.sc_ccbs[1].ccb_dmamap->loaded);
+	/* Cleanly recover via Phase 2 Device Reset */
+	emu_set_fault_ignore_abort(0);
+	corv_timeout(&sc.sc_ccbs[1]);
+	assert(corv_intr(&sc) == 1);
+	assert(xs_high.error == XS_TIMEOUT && !sc.sc_ldn[1].ldn_busy);
+	printf("[PASS] I20 (H3a/H4a): Queued CHECK CONDITION abort race preserves peer; Phase 2 CMD_RESET race protects DMA\n");
+
 	/* Cleanup allocated stub DMA maps */
 	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
 	for (i = 0; i < CORV_LDN_MAX; i++)
 		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
 	emu_close();
 
-	printf("ALL 18 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	printf("ALL 20 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
 	return 0;
 }

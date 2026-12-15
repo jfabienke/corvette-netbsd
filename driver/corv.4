@@ -30,14 +30,18 @@ Key hardware and driver features include:
 .It
 32-bit MCA bus-master zero-copy DMA
 .Pq Li mca32_bus_dma_tag
-on validated 32-bit MCA slots with 32 scatter-gather segments per LDN, falling
-back conservatively to 24-bit bounce-safe DMA on 16-bit slots, Spock adapters,
-or incomplete
+on validated 32-bit MCA slots with 17 scatter-gather segments per LDN
+.Pq matching Rev 0x77's Li 0x88 Ns -byte hardware descriptor limit while mapping unaligned 64 KB Dv MAXPHYS No transfers with zero copies ,
+falling back conservatively to 24-bit bounce-safe DMA on 16-bit slots, Spock
+adapters, or incomplete
 .Dv GET_POS_INFO
 responses.
 .It
-Dynamic 15-entry Logical Device Number (LDN) LRU cache mapping up to 16 Wide
-targets across LDNs
+Dynamic 15-entry Logical Device Number (LDN) LRU cache mapping up to 30 targets
+across two independent 16-target Fast/Wide channels and 8 LUNs per target in
+Separate Bus Mode
+.Pq or 1 channel of 8 targets in Combined Mode
+across LDNs
 .Li 0x0\(en0xE
 via
 .Dv IM_ASSIGN_IMM_CMD
@@ -49,7 +53,7 @@ Corvette concurrent short-write hardware erratum.
 Per-command callout timeout recovery with surgical 4-tier escalation:
 .Dv IM_ABORT_IMM_CMD
 .Pq Li 0x040F
-to single-LDN Device Reset
+to Corvette single-LDN Device Reset
 .Pq Li 0x0400
 to Corvette soft adapter reset
 .Pq Li 0x0400 No on LDN Li 0xF
@@ -79,8 +83,8 @@ shutdown quiesce disabling bus-master DMA and interrupts across reboot.
 .Sh CONFIGURATION FLAGS
 The following optional
 .Va flags
-bits may be set in the kernel configuration or via
-.Xr userconf 4 :
+bits may be set in the kernel configuration file
+.Pq runtime toggles are provided via Xr sysctl 8 :
 .Bl -tag -width "0x04" -compact
 .It Li 0x01
 Force asynchronous SCSI transfers by setting

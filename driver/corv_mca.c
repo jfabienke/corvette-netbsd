@@ -164,6 +164,7 @@ struct corv_softc {
 	bool			 sc_hba_busy;
 	bool			 sc_hba_done;
 	uint8_t			 sc_hba_event;
+	bool			 sc_sync_clear_pending;
 
 	/* scsipi(9) state */
 	struct scsipi_adapter	 sc_adapter;
@@ -428,9 +429,11 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 	bool remove_failed = false;
 	bool isolated_offline = false;
 	bool soft_ok = false;
+	bool was_hba_busy;
 
 	if (sc->sc_resetting || sc->sc_offline)
 		return;
+	was_hba_busy = sc->sc_hba_busy;
 	sc->sc_resetting = true;
 	sc->sc_hba_busy = true;
 	sc->sc_reset_gen++;
@@ -438,11 +441,13 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 	/*
 	 * 1. Quiesce all adapter DMA BEFORE unloading any DMA mappings or
 	 *    releasing buffers back to NetBSD.
-	 *    On Corvette I/O escalations (timedout_ldn != CORV_LDN_HBA), try
-	 *    a soft adapter reset (IM_RESET on LDN 0xF -> 0xAF) first so DMA
-	 *    halts and SCSI buses reset without rebooting the 80C186.
+	 *    On Corvette I/O escalations (timedout_ldn != CORV_LDN_HBA) when
+	 *    LDN 0xF had no concurrent transaction in flight (!was_hba_busy),
+	 *    try a soft adapter reset (IM_RESET on LDN 0xF -> 0xAF) first so
+	 *    DMA halts and SCSI buses reset without rebooting the 80C186.
 	 */
-	if (sc->sc_is_corvette && timedout_ldn != CORV_LDN_HBA) {
+	if (sc->sc_is_corvette && timedout_ldn != CORV_LDN_HBA &&
+	    !was_hba_busy) {
 		aprint_error_dev(sc->sc_dev,
 		    "escalating to soft adapter reset to quiesce DMA "
 		    "(ldn %d)\n", timedout_ldn);
@@ -537,6 +542,7 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 
 	sc->sc_active_count = 0;
 	sc->sc_erratum_barrier = false;
+	sc->sc_sync_clear_pending = false;
 
 	if (isolated_offline) {
 		sc->sc_offline = true;
@@ -563,6 +569,52 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 					    "taking adapter offline\n", i);
 					remove_failed = true;
 					break;
+				}
+			}
+		}
+
+		/*
+		 * Re-apply user-configured DMA pacing (0x040D) and firmware
+		 * watchdog timeout (0x040C) after a full 80C186 BCR hardware
+		 * reset so hardware and software sysctl state never diverge.
+		 */
+		if (!remove_failed && !soft_ok && sc->sc_is_corvette) {
+			if (sc->sc_pacing != 100) {
+				uint32_t pimm = CORV_IMM_DMA_PACING |
+				    (((uint32_t)sc->sc_pacing) << 16);
+				if (corv_issue_cmd(sc, pimm,
+				    CORV_ATTN_IMM_CMD | CORV_LDN_HBA) != 0) {
+					sc->sc_pacing = 100;
+				} else {
+					int perr = corv_poll_hba(sc,
+					    CORV_CMD_TIMEOUT_US,
+					    CORV_ISR_IMM_OK);
+					if (perr == ETIMEDOUT)
+						remove_failed = true;
+					else if (perr != 0)
+						sc->sc_pacing = 100;
+				}
+			}
+			if (!remove_failed &&
+			    sc->sc_fw_timeout != CORV_FEAT_DEFAULT_TIMEOUT) {
+				uint32_t fimm = CORV_IMM_FEATURE_CTRL |
+				    (((uint32_t)(sc->sc_fw_timeout &
+				     CORV_FEAT_TIMEOUT_MASK)) << 16) |
+				    (((uint32_t)(sc->sc_ext_rate & 0x07)) <<
+				     (16 + CORV_FEAT_RATE_SHIFT));
+				if (corv_issue_cmd(sc, fimm,
+				    CORV_ATTN_IMM_CMD | CORV_LDN_HBA) != 0) {
+					sc->sc_fw_timeout =
+					    CORV_FEAT_DEFAULT_TIMEOUT;
+				} else {
+					int ferr = corv_poll_hba(sc,
+					    CORV_CMD_TIMEOUT_US,
+					    CORV_ISR_IMM_OK);
+					if (ferr == ETIMEDOUT)
+						remove_failed = true;
+					else if (ferr != 0)
+						sc->sc_fw_timeout =
+						    CORV_FEAT_DEFAULT_TIMEOUT;
 				}
 			}
 		}
@@ -843,7 +895,7 @@ corv_read_hba_tsb_locked(struct corv_softc *sc, struct corv_tsb *out)
 	    offsetof(struct corv_dma_pool, scb[CORV_LDN_HBA])),
 	    CORV_ATTN_SCB | CORV_LDN_HBA);
 	if (err != 0)
-		return err;
+		return EBUSY;
 
 	err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_SCB_OK);
 	if (err != 0)
@@ -916,7 +968,8 @@ corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
 		if (err == EIO && sc->sc_debug && !sc->sc_offline &&
 		    !sc->sc_resetting) {
 			struct corv_tsb hba_tsb;
-			if (corv_read_hba_tsb_locked(sc, &hba_tsb) == 0) {
+			int tsb_err = corv_read_hba_tsb_locked(sc, &hba_tsb);
+			if (tsb_err == 0) {
 				aprint_verbose_dev(sc->sc_dev,
 				    "ASSIGN(ldn=%d bus=%d target=%d lun=%d "
 				    "op=%d) rejected: end=0x%04x "
@@ -927,6 +980,9 @@ corv_assign_ldn(struct corv_softc *sc, int ldn, int bus, int target, int lun,
 				    hba_tsb.tsb_dev_error,
 				    hba_tsb.tsb_cmd_error,
 				    le16toh(hba_tsb.tsb_reserved2));
+			} else if (tsb_err == ETIMEDOUT ||
+			    tsb_err == ECANCELED) {
+				return tsb_err;
 			}
 		}
 		return err;
@@ -1063,6 +1119,8 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
  * Issue FEATURE CONTROL (0x040C) on LDN 0xF (global) or a target LDN.
  * On Corvette Rev 0x77, issuing on LDN 0xF updates timeout/ext_rate and clears
  * cached firmware sync-negotiated state across all LDNs 0..14.
+ * Returns EBUSY on pre-submission failure and ETIMEDOUT strictly when a
+ * submitted command timed out waiting for HBA completion.
  * Caller must hold sc_lock and (when ldn == CORV_LDN_HBA) sc_hba_busy.
  */
 static int
@@ -1079,14 +1137,15 @@ corv_feature_control_locked(struct corv_softc *sc, int ldn, uint16_t timeout_s,
 	err = corv_issue_cmd(sc, imm,
 	    CORV_ATTN_IMM_CMD | (uint8_t)(ldn & CORV_ISR_LDN_MASK));
 	if (err != 0)
-		return err;
+		return EBUSY;
 
 	if (ldn == CORV_LDN_HBA) {
 		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_IMM_OK);
 		if (err == EIO && sc->sc_debug && !sc->sc_offline &&
 		    !sc->sc_resetting) {
 			struct corv_tsb hba_tsb;
-			if (corv_read_hba_tsb_locked(sc, &hba_tsb) == 0) {
+			int tsb_err = corv_read_hba_tsb_locked(sc, &hba_tsb);
+			if (tsb_err == 0) {
 				aprint_verbose_dev(sc->sc_dev,
 				    "FEATURE_CTRL(timeout=%u rate=%u) "
 				    "rejected: end=0x%04x dev_err=0x%02x "
@@ -1096,6 +1155,9 @@ corv_feature_control_locked(struct corv_softc *sc, int ldn, uint16_t timeout_s,
 				    hba_tsb.tsb_dev_error,
 				    hba_tsb.tsb_cmd_error,
 				    le16toh(hba_tsb.tsb_reserved2));
+			} else if (tsb_err == ETIMEDOUT ||
+			    tsb_err == ECANCELED) {
+				return tsb_err;
 			}
 		}
 		return err;
@@ -1107,27 +1169,47 @@ corv_feature_control_locked(struct corv_softc *sc, int ldn, uint16_t timeout_s,
  * Update global sc_nosync and, on Corvette, issue FEATURE CONTROL (0x040C) on
  * LDN 0xF to clear cached sync-negotiated flags on all LDNs so already-sync
  * targets renegotiate cleanly on subsequent commands.
+ * Preserves existing sc_nosync if LDN 0xF is busy or rejects the command, and
+ * resets the HBA if a submitted FEATURE CONTROL times out.
  * Caller must hold sc_lock.
  */
 static int
 corv_set_nosync_locked(struct corv_softc *sc, bool nosync)
 {
-	int err = 0;
+	uint32_t gen;
+	int err;
 
-	sc->sc_nosync = nosync;
-	if (sc->sc_is_corvette && !sc->sc_offline && !sc->sc_resetting &&
-	    !sc->sc_hba_busy) {
-		uint32_t gen = sc->sc_reset_gen;
-		sc->sc_hba_busy = true;
-		err = corv_feature_control_locked(sc, CORV_LDN_HBA,
-		    sc->sc_fw_timeout, sc->sc_ext_rate);
-		if (sc->sc_reset_gen == gen && !sc->sc_offline)
-			sc->sc_hba_busy = false;
-		if (err != 0) {
-			aprint_error_dev(sc->sc_dev,
-			    "FEATURE CONTROL sync renegotiation failed (%d)\n",
-			    err);
-		}
+	if (sc->sc_offline || sc->sc_resetting)
+		return EIO;
+	if (!sc->sc_is_corvette) {
+		sc->sc_nosync = nosync;
+		return 0;
+	}
+	if (sc->sc_hba_busy)
+		return EBUSY;
+
+	gen = sc->sc_reset_gen;
+	sc->sc_hba_busy = true;
+	err = corv_feature_control_locked(sc, CORV_LDN_HBA,
+	    sc->sc_fw_timeout, sc->sc_ext_rate);
+	if (err == ETIMEDOUT && sc->sc_reset_gen == gen && !sc->sc_offline &&
+	    !sc->sc_resetting) {
+		aprint_error_dev(sc->sc_dev,
+		    "FEATURE CONTROL sync renegotiation timed out after "
+		    "submission; resetting HBA\n");
+		corv_hba_reset_locked(sc, CORV_LDN_HBA);
+	} else if (sc->sc_reset_gen == gen && !sc->sc_offline) {
+		sc->sc_hba_busy = false;
+	}
+
+	if (err == 0 && (sc->sc_reset_gen != gen || sc->sc_offline))
+		err = ECANCELED;
+	if (err == 0) {
+		sc->sc_nosync = nosync;
+		sc->sc_sync_clear_pending = false;
+	} else {
+		aprint_error_dev(sc->sc_dev,
+		    "FEATURE CONTROL sync renegotiation failed (%d)\n", err);
 	}
 	return err;
 }
@@ -1153,13 +1235,15 @@ corv_set_pacing_locked(struct corv_softc *sc, int pct)
 	gen = sc->sc_reset_gen;
 	sc->sc_hba_busy = true;
 	imm = CORV_IMM_DMA_PACING | (((uint32_t)(pct & 0xff)) << 16);
-	err = corv_issue_cmd(sc, imm, CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
-	if (err == 0) {
+	if (corv_issue_cmd(sc, imm, CORV_ATTN_IMM_CMD | CORV_LDN_HBA) != 0) {
+		err = EBUSY;
+	} else {
 		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_IMM_OK);
 		if (err == EIO && sc->sc_debug && !sc->sc_offline &&
 		    !sc->sc_resetting) {
 			struct corv_tsb hba_tsb;
-			if (corv_read_hba_tsb_locked(sc, &hba_tsb) == 0) {
+			int tsb_err = corv_read_hba_tsb_locked(sc, &hba_tsb);
+			if (tsb_err == 0) {
 				aprint_verbose_dev(sc->sc_dev,
 				    "DMA_PACING(pct=%d) rejected: "
 				    "end=0x%04x dev_err=0x%02x "
@@ -1169,11 +1253,25 @@ corv_set_pacing_locked(struct corv_softc *sc, int pct)
 				    hba_tsb.tsb_dev_error,
 				    hba_tsb.tsb_cmd_error,
 				    le16toh(hba_tsb.tsb_reserved2));
+			} else if (tsb_err == ETIMEDOUT ||
+			    tsb_err == ECANCELED) {
+				err = tsb_err;
 			}
 		}
 	}
-	if (sc->sc_reset_gen == gen && !sc->sc_offline)
+
+	if (err == ETIMEDOUT && sc->sc_reset_gen == gen && !sc->sc_offline &&
+	    !sc->sc_resetting) {
+		aprint_error_dev(sc->sc_dev,
+		    "DMA_PACING(%d) timed out after submission; resetting "
+		    "HBA\n", pct);
+		corv_hba_reset_locked(sc, CORV_LDN_HBA);
+	} else if (sc->sc_reset_gen == gen && !sc->sc_offline) {
 		sc->sc_hba_busy = false;
+	}
+
+	if (err == 0 && (sc->sc_reset_gen != gen || sc->sc_offline))
+		err = ECANCELED;
 	if (err == 0)
 		sc->sc_pacing = (uint8_t)pct;
 	return err;
@@ -1201,10 +1299,22 @@ corv_set_fw_timeout_locked(struct corv_softc *sc, int timeout_s)
 	sc->sc_hba_busy = true;
 	err = corv_feature_control_locked(sc, CORV_LDN_HBA,
 	    (uint16_t)timeout_s, sc->sc_ext_rate);
-	if (sc->sc_reset_gen == gen && !sc->sc_offline)
+	if (err == ETIMEDOUT && sc->sc_reset_gen == gen && !sc->sc_offline &&
+	    !sc->sc_resetting) {
+		aprint_error_dev(sc->sc_dev,
+		    "FEATURE_CTRL(timeout=%d) timed out after submission; "
+		    "resetting HBA\n", timeout_s);
+		corv_hba_reset_locked(sc, CORV_LDN_HBA);
+	} else if (sc->sc_reset_gen == gen && !sc->sc_offline) {
 		sc->sc_hba_busy = false;
-	if (err == 0)
+	}
+
+	if (err == 0 && (sc->sc_reset_gen != gen || sc->sc_offline))
+		err = ECANCELED;
+	if (err == 0) {
 		sc->sc_fw_timeout = (uint16_t)timeout_s;
+		sc->sc_sync_clear_pending = false;
+	}
 	return err;
 }
 
@@ -1245,21 +1355,32 @@ corv_audit_ldn_map_locked(struct corv_softc *sc, int *mismatches_out)
 	bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0, sizeof(*sc->sc_pool),
 	    BUS_DMASYNC_PREWRITE | BUS_DMASYNC_PREREAD);
 
-	err = corv_issue_cmd(sc,
+	if (corv_issue_cmd(sc,
 	    (uint32_t)(sc->sc_pool_paddr +
 	    offsetof(struct corv_dma_pool, scb[CORV_LDN_HBA])),
-	    CORV_ATTN_SCB | CORV_LDN_HBA);
-	if (err == 0)
+	    CORV_ATTN_SCB | CORV_LDN_HBA) != 0) {
+		err = EBUSY;
+	} else {
 		err = corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_SCB_OK);
-	if (err == 0)
-		bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0,
-		    sizeof(*sc->sc_pool),
-		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+	}
 
+	if (err == ETIMEDOUT && sc->sc_reset_gen == gen && !sc->sc_offline &&
+	    !sc->sc_resetting) {
+		aprint_error_dev(sc->sc_dev,
+		    "GET_LDN_MAP timed out after submission; resetting HBA\n");
+		corv_hba_reset_locked(sc, CORV_LDN_HBA);
+		return ETIMEDOUT;
+	}
 	if (sc->sc_reset_gen == gen && !sc->sc_offline)
 		sc->sc_hba_busy = false;
+	if (err == 0 && (sc->sc_reset_gen != gen || sc->sc_offline))
+		err = ECANCELED;
 	if (err != 0)
 		return err;
+
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0,
+	    sizeof(*sc->sc_pool),
+	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 
 	for (i = 0; i < CORV_LDN_MAX; i++) {
 		uint16_t ent = le16toh(sc->sc_pool->ldn_map[i]);
@@ -1320,9 +1441,9 @@ corv_sysctl_nosync(SYSCTLFN_ARGS)
 		return error;
 
 	mutex_enter(&sc->sc_lock);
-	(void)corv_set_nosync_locked(sc, val);
+	error = corv_set_nosync_locked(sc, val);
 	mutex_exit(&sc->sc_lock);
-	return 0;
+	return error;
 }
 
 static int
@@ -1467,7 +1588,15 @@ corv_shutdown(device_t self, int how)
 		}
 	}
 
-	/* Disable bus-master DMA and adapter interrupts across reboot/halt */
+	/*
+	 * Disable bus-master DMA and adapter interrupts across reboot/halt;
+	 * if in-flight commands failed to drain within 500 ms, pulse BCR
+	 * hardware reset first so the 80C186/Cutlass halts SCSI bus activity.
+	 */
+	if (sc->sc_active_count > 0 || sc->sc_hba_busy) {
+		corv_write_1(sc, CORV_REG_BCR, CORV_BCR_HW_RESET);
+		delay(50);
+	}
 	corv_write_1(sc, CORV_REG_BCR, 0);
 	sc->sc_offline = true;
 	mutex_exit(&sc->sc_lock);
@@ -1514,18 +1643,23 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	    (ma->ma_pos[4] & CORV_POS4_IRQ11))
 		sc->sc_irq = 11;
 
+	/*
+	 * When extended POS subaddressing leaves POS6 != 0 (e.g. @8EFC.ADF
+	 * 0x7C), POS3/POS4 reflect banked subaddress registers rather than
+	 * POS3A/POS4A. Keep fallback host IDs within 0..7 to match the
+	 * 8-target fallback channel until GET_POS_INFO confirms Separate Mode.
+	 */
 	if (sc->sc_is_corvette && ma->ma_pos[6] != 0) {
 		sc->sc_adapter_id[0] = 7;
+		sc->sc_adapter_id[1] = 7;
 	} else {
 		sc->sc_adapter_id[0] = (ma->ma_pos[3] & CORV_POS3_ID_LO_MASK) >>
 		    CORV_POS3_ID_LO_SHIFT;
-		if (sc->sc_is_corvette)
-			sc->sc_adapter_id[0] |=
-			    (ma->ma_pos[3] & CORV_POS3_ID_HI_BIT) >> 1;
+		sc->sc_adapter_id[1] = sc->sc_is_corvette ?
+		    (((ma->ma_pos[4] & CORV_POS4_ID_MASK) >>
+		      CORV_POS4_ID_SHIFT) & 0x07) :
+		    sc->sc_adapter_id[0];
 	}
-	sc->sc_adapter_id[1] = sc->sc_is_corvette ?
-	    ((ma->ma_pos[4] & CORV_POS4_ID_MASK) >> CORV_POS4_ID_SHIFT) :
-	    sc->sc_adapter_id[0];
 
 	sc->sc_separate_bus = false;
 	sc->sc_ntargets = 8;
@@ -1647,6 +1781,13 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 			aprint_error_dev(self,
 			    "failed to clear default LDNs (%d)\n", err);
 			sc->sc_hba_busy = false;
+			if (err == ETIMEDOUT && corv_hw_reset_raw(sc) != 0 &&
+			    !corv_mca_isolate_slot(sc)) {
+				pool_map_loaded = false;
+				pool_map_created = false;
+				pool_mapped = false;
+				pool_alloc = false;
+			}
 			goto fail;
 		}
 	} else {
@@ -1658,6 +1799,14 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 				    "failed to clear default LDN %d (%d)\n",
 				    i, err);
 				sc->sc_hba_busy = false;
+				if (err == ETIMEDOUT &&
+				    corv_hw_reset_raw(sc) != 0 &&
+				    !corv_mca_isolate_slot(sc)) {
+					pool_map_loaded = false;
+					pool_map_created = false;
+					pool_mapped = false;
+					pool_alloc = false;
+				}
 				goto fail;
 			}
 		}
@@ -1819,6 +1968,35 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 			xs->error = XS_RESOURCE_SHORTAGE;
 			scsipi_done(xs);
 			return;
+		}
+
+		/*
+		 * Drain any deferred FEATURE CONTROL sync-clear requested by
+		 * ADAPTER_REQ_SET_XFER_MODE while LDN 0xF was busy.
+		 */
+		if (sc->sc_sync_clear_pending && sc->sc_is_corvette &&
+		    !sc->sc_hba_busy) {
+			uint32_t sgen = sc->sc_reset_gen;
+			sc->sc_hba_busy = true;
+			err = corv_feature_control_locked(sc, CORV_LDN_HBA,
+			    sc->sc_fw_timeout, sc->sc_ext_rate);
+			if (err == ETIMEDOUT && sc->sc_reset_gen == sgen &&
+			    !sc->sc_offline && !sc->sc_resetting) {
+				corv_hba_reset_locked(sc, CORV_LDN_HBA);
+			} else if (sc->sc_reset_gen == sgen &&
+			    !sc->sc_offline) {
+				sc->sc_hba_busy = false;
+				if (err == 0)
+					sc->sc_sync_clear_pending = false;
+			}
+			if (sc->sc_offline || sc->sc_reset_gen != sgen) {
+				bool offline = sc->sc_offline;
+				mutex_exit(&sc->sc_lock);
+				xs->error = offline ? XS_DRIVER_STUFFUP :
+				    XS_RESOURCE_SHORTAGE;
+				scsipi_done(xs);
+				return;
+			}
 		}
 
 		uint32_t alloc_gen = sc->sc_reset_gen;
@@ -1998,8 +2176,14 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 						delay(1);
 					}
 				}
-				/* Phase 2: Surgical Device Reset on target LDN */
-				if (!sc->sc_offline &&
+				/*
+				 * Phase 2 (Corvette only): Surgical Device
+				 * Reset on target LDN. Skipped on Spock where
+				 * 0x0400 indexes by LDN rather than assigned
+				 * target ID.
+				 */
+				if (sc->sc_is_corvette &&
+				    !sc->sc_offline &&
 				    sc->sc_reset_gen == abort_gen &&
 				    sc->sc_ldn[ldn].ldn_busy &&
 				    ccb->ccb_seq == cmd_seq) {
@@ -2065,21 +2249,48 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 	case ADAPTER_REQ_SET_XFER_MODE: {
 		struct scsipi_xfer_mode *xm = arg;
 		int bus = chan->chan_channel;
+		uint16_t bit;
+		bool was_nosync;
 
 		if (xm == NULL || bus < 0 || bus >= CORV_MAX_BUS ||
 		    xm->xm_target < 0 || xm->xm_target >= sc->sc_ntargets)
 			break;
 
+		bit = (uint16_t)(1U << xm->xm_target);
 		mutex_enter(&sc->sc_lock);
+		was_nosync = (sc->sc_target_nosync[bus] & bit) != 0;
 		if (sc->sc_nosync || !(xm->xm_mode & PERIPH_CAP_SYNC)) {
-			sc->sc_target_nosync[bus] |=
-			    (uint16_t)(1U << xm->xm_target);
+			sc->sc_target_nosync[bus] |= bit;
 			xm->xm_mode &= ~PERIPH_CAP_SYNC;
 			xm->xm_period = 0;
 			xm->xm_offset = 0;
+			if (!was_nosync && sc->sc_is_corvette &&
+			    !sc->sc_offline && !sc->sc_resetting) {
+				if (!sc->sc_hba_busy) {
+					uint32_t sgen = sc->sc_reset_gen;
+					sc->sc_hba_busy = true;
+					err = corv_feature_control_locked(sc,
+					    CORV_LDN_HBA, sc->sc_fw_timeout,
+					    sc->sc_ext_rate);
+					if (err == ETIMEDOUT &&
+					    sc->sc_reset_gen == sgen &&
+					    !sc->sc_offline &&
+					    !sc->sc_resetting) {
+						corv_hba_reset_locked(sc,
+						    CORV_LDN_HBA);
+					} else if (sc->sc_reset_gen == sgen &&
+					    !sc->sc_offline) {
+						sc->sc_hba_busy = false;
+						if (err != 0)
+							sc->sc_sync_clear_pending =
+							    true;
+					}
+				} else {
+					sc->sc_sync_clear_pending = true;
+				}
+			}
 		} else {
-			sc->sc_target_nosync[bus] &=
-			    (uint16_t)~(1U << xm->xm_target);
+			sc->sc_target_nosync[bus] &= (uint16_t)~bit;
 		}
 		if (!sc->sc_is_corvette)
 			xm->xm_mode &= ~PERIPH_CAP_WIDE16;
@@ -2106,11 +2317,12 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 		return 0;
 
 	bsr = corv_read_1(sc, CORV_REG_BSR);
-	if ((bsr & CORV_BSR_INTR_REQ) == 0)
+	if (bsr == 0xff || (bsr & CORV_BSR_INTR_REQ) == 0)
 		return 0;
 
 	/* Wait for attention register not busy before reading ISR & EOI */
-	(void)corv_wait_not_busy(sc, 10000);
+	if (corv_wait_not_busy(sc, 10000) != 0)
+		return 0;
 
 	isr = corv_read_1(sc, CORV_REG_ISR);
 	event = isr & CORV_ISR_EVENT_MASK;
@@ -2154,7 +2366,11 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	if (!sc->sc_ldn[ldn].ldn_busy)
 		return 1;
 
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0, sizeof(*sc->sc_pool),
+	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+
 	ccb = sc->sc_ldn[ldn].ldn_ccb;
+	tsb = &sc->sc_pool->tsb[ldn];
 	was_aborting = ((ccb->ccb_flags & CORV_CCB_ABORTING) != 0);
 
 	/*
@@ -2165,10 +2381,13 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 	 *   (original SCB finished right before ABORT):
 	 *     * Corvette Rev 0x77 silently drops IM_ABORT when a completion is
 	 *       already in the ISR/FIFO, so no second 0xA0 will ever arrive —
-	 *       complete cleanly and release the LDN immediately.
+	 *       complete cleanly and release the LDN immediately. Likewise, if
+	 *       the original SCB completed with CMD_FAIL (0xC0) and populated
+	 *       the zeroed TSB (e.g. CHECK CONDITION / BUSY / SELTIMEOUT),
+	 *       deliver the real SCB status rather than resetting peer disks.
 	 *     * Spock (0x8EFF/0x8EFE) delivers a delayed 0xA0 after the SCB
 	 *       completion, so hold the LDN under a bounded recovery timer.
-	 *   Any error event during ABORT fails abort recovery and resets HBA.
+	 *   Any unpopulated/abort error event fails recovery and resets HBA.
 	 */
 	if (!was_aborting) {
 		if (event == CORV_ISR_IMM_OK)
@@ -2180,6 +2399,14 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 		    event == CORV_ISR_SCB_RETRY) {
 			if (!sc->sc_is_corvette)
 				sc->sc_ldn[ldn].ldn_abort_ack_pending = true;
+		} else if (sc->sc_is_corvette && event == CORV_ISR_CMD_FAIL &&
+		    (ccb->ccb_flags & CORV_CCB_DEV_RESETTING) == 0 &&
+		    (tsb->tsb_last_scb_addr != 0 ||
+		     tsb->tsb_end_status != 0 ||
+		     tsb->tsb_dev_status != 0 ||
+		     tsb->tsb_dev_error != 0 ||
+		     tsb->tsb_cmd_error != 0)) {
+			/* Original SCB populated TSB before IM_ABORT arrived */
 		} else {
 			if (event == CORV_ISR_HW_FAIL)
 				CORV_STAT_INC(sc, dma_errors);
@@ -2191,12 +2418,8 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 		}
 	}
 
-	bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0, sizeof(*sc->sc_pool),
-	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
-
 	corv_cancel_callout_locked(sc, ccb);
 	xs = ccb->ccb_xs;
-	tsb = &sc->sc_pool->tsb[ldn];
 
 	if (xs->datalen > 0) {
 		bus_dmamap_sync(sc->sc_data_dmat, ccb->ccb_dmamap, 0,
@@ -2429,10 +2652,13 @@ corv_timeout(void *arg)
 		}
 	}
 
-	if ((ccb->ccb_flags & CORV_CCB_DEV_RESETTING) == 0) {
+	if (sc->sc_is_corvette &&
+	    (ccb->ccb_flags & CORV_CCB_DEV_RESETTING) == 0) {
 		/*
-		 * Phase 2: Surgical single-LDN Device Reset (0x0400 on target
-		 * LDN) before escalating to adapter-wide reset.
+		 * Phase 2 (Corvette only): Surgical single-LDN Device Reset
+		 * (0x0400 on target LDN) before escalating to adapter-wide
+		 * reset. Skipped on Spock where 0x0400 indexes by LDN rather
+		 * than assigned target ID.
 		 */
 		aprint_error_dev(sc->sc_dev,
 		    "abort failed/timed out on ldn %d, issuing device reset\n",

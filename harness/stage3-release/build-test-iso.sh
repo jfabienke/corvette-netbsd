@@ -15,19 +15,40 @@ SRC="$ROOT/refs/netbsd-src"
 OBJ="$ROOT/build/obj-i386"
 TOOLS="$ROOT/build/tools-i386"
 CORV_KERNEL="${CORV_KERNEL:-PS2_CORVETTE}"
+CORV_KERNEL_LC="$(printf '%s' "$CORV_KERNEL" | tr '[:upper:]' '[:lower:]')"
 KERNEL="$OBJ/sys/arch/i386/compile/${CORV_KERNEL}/netbsd"
 BOOTXX="$OBJ/sys/arch/i386/stand/cdboot/bootxx_cd9660"
 BOOTLOADER="$OBJ/sys/arch/i386/stand/boot/biosboot/boot"
 INTREE_BOOTLOADER="$SRC/sys/arch/i386/stand/boot/biosboot/boot"
 STAGE="${CORV_ISO_STAGE:-$ROOT/build/iso-stage-full}"
-OUT="${CORV_ISO_OUT:-$ROOT/build/netbsd-corvette-${CORV_KERNEL,,}-i386.iso}"
+OUT="${CORV_ISO_OUT:-$ROOT/build/netbsd-corvette-${CORV_KERNEL_LC}-i386.iso}"
 MAKEFS="$TOOLS/bin/nbmakefs"
+NBMAKE="$TOOLS/bin/nbmake-i386"
 NM="$TOOLS/bin/i486--netbsdelf-nm"
 NPROC="${NPROC:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
 
 if [ ! -d "$SRC" ]; then
     echo "Error: NetBSD source tree not found at $SRC" >&2
     exit 1
+fi
+
+if ! grep -q '__pad\[38\]' "$SRC/sys/arch/i386/stand/lib/getextmemx.c" 2>/dev/null; then
+    echo "Error: $SRC is missing driver/netbsd-mca-tree.patch (PS/2 INT 15h AH=0xC7 fix)!" >&2
+    echo "Apply with: git -C \"$SRC\" apply \"$ROOT/driver/netbsd-mca-tree.patch\"" >&2
+    exit 1
+fi
+
+# Sync tracked driver sources and kernel config into NetBSD tree when not symlinked
+for f in corv_mca.c corvreg.h; do
+    if [ ! -e "$SRC/sys/dev/mca/$f" ] || ! cmp -s "$ROOT/driver/$f" "$SRC/sys/dev/mca/$f"; then
+        cp "$ROOT/driver/$f" "$SRC/sys/dev/mca/$f"
+    fi
+done
+if [ -f "$ROOT/driver/${CORV_KERNEL}" ]; then
+    if [ ! -e "$SRC/sys/arch/i386/conf/${CORV_KERNEL}" ] || \
+       ! cmp -s "$ROOT/driver/${CORV_KERNEL}" "$SRC/sys/arch/i386/conf/${CORV_KERNEL}"; then
+        cp "$ROOT/driver/${CORV_KERNEL}" "$SRC/sys/arch/i386/conf/${CORV_KERNEL}"
+    fi
 fi
 
 echo "==> Building ${CORV_KERNEL} kernel..."
@@ -56,6 +77,15 @@ if [ ! -x "$MAKEFS" ]; then
     exit 1
 fi
 
+if [ -x "$NBMAKE" ]; then
+    echo "==> Building patched /boot (biosboot with INT 15h AH=0xC7 fix)..."
+    (
+        cd "$SRC/sys/arch/i386/stand"
+        "$NBMAKE" obj >/dev/null
+        "$NBMAKE" -j "$NPROC" dependall >/dev/null
+    )
+fi
+
 if [ ! -f "$BOOTXX" ]; then
     if [ -f "$STAGE/usr/mdec/bootxx_cd9660" ]; then
         BOOTXX="$STAGE/usr/mdec/bootxx_cd9660"
@@ -71,18 +101,14 @@ if [ -f "$BOOTLOADER" ]; then
     BOOT_SRC="$BOOTLOADER"
 elif [ -f "$INTREE_BOOTLOADER" ]; then
     BOOT_SRC="$INTREE_BOOTLOADER"
-elif [ -f "$STAGE/boot" ]; then
-    BOOT_SRC="$STAGE/boot"
 else
-    echo "Error: NetBSD /boot bootloader not found in $STAGE, $BOOTLOADER, or $INTREE_BOOTLOADER" >&2
+    echo "Error: patched NetBSD /boot bootloader not found at $BOOTLOADER or $INTREE_BOOTLOADER" >&2
     exit 1
 fi
 
-if [ "$BOOT_SRC" != "$STAGE/boot" ]; then
-    echo "==> Staging patched /boot bootloader from $BOOT_SRC..."
-    rm -f "$STAGE/boot"
-    cp "$BOOT_SRC" "$STAGE/boot"
-fi
+echo "==> Staging patched /boot bootloader from $BOOT_SRC..."
+rm -f "$STAGE/boot"
+cp "$BOOT_SRC" "$STAGE/boot"
 
 cat > "$STAGE/boot.cfg" <<EOF
 banner=NetBSD/i386 IBM Corvette (0x8EFC) Test ISO (${CORV_KERNEL})

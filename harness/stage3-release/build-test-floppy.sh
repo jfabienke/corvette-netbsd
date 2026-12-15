@@ -20,16 +20,20 @@ SRC="$ROOT/refs/netbsd-src"
 OBJ="$ROOT/build/obj-i386"
 TOOLS="$ROOT/build/tools-i386"
 CORV_KERNEL="${CORV_KERNEL:-PS2_CORVETTE}"
+CORV_KERNEL_LC="$(printf '%s' "$CORV_KERNEL" | tr '[:upper:]' '[:lower:]')"
 FLOPPY_KB="${FLOPPY_KB:-1440}"
 CONSOLE="${FLOPPY_CONSOLE:-pc}"
 KERNEL="$OBJ/sys/arch/i386/compile/${CORV_KERNEL}/netbsd"
+OBJ_BOOTXX="$OBJ/sys/arch/i386/stand/bootxx/bootxx_ustarfs/bootxx_ustarfs"
 BOOTXX="${BOOTXX_USTARFS:-$ROOT/build/iso-stage-full/usr/mdec/bootxx_ustarfs}"
 BOOTLOADER="$OBJ/sys/arch/i386/stand/boot/biosboot/boot"
 INTREE_BOOTLOADER="$SRC/sys/arch/i386/stand/boot/biosboot/boot"
 INSTALLBOOT="$TOOLS/bin/nbinstallboot"
+NBMAKE="$TOOLS/bin/nbmake-i386"
 STRIP="$TOOLS/bin/i486--netbsdelf-strip"
 NM="$TOOLS/bin/i486--netbsdelf-nm"
-OUT="${CORV_FLOPPY_OUT:-$ROOT/build/netbsd-corvette-${CORV_KERNEL,,}-${FLOPPY_KB}k.flp}"
+NPROC="${NPROC:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
+OUT="${CORV_FLOPPY_OUT:-$ROOT/build/netbsd-corvette-${CORV_KERNEL_LC}-${FLOPPY_KB}k.flp}"
 
 case "$FLOPPY_KB" in
     1440) FLOPPY_BYTES=1474560 ;;
@@ -39,6 +43,39 @@ case "$FLOPPY_KB" in
         exit 1
         ;;
 esac
+
+if [ -d "$SRC" ]; then
+    if ! grep -q '__pad\[38\]' "$SRC/sys/arch/i386/stand/lib/getextmemx.c" 2>/dev/null; then
+        echo "Error: $SRC is missing driver/netbsd-mca-tree.patch (PS/2 INT 15h AH=0xC7 fix)!" >&2
+        exit 1
+    fi
+    NEED_KBUILD=0
+    for f in corv_mca.c corvreg.h; do
+        if [ ! -e "$SRC/sys/dev/mca/$f" ] || ! cmp -s "$ROOT/driver/$f" "$SRC/sys/dev/mca/$f"; then
+            cp "$ROOT/driver/$f" "$SRC/sys/dev/mca/$f"
+            NEED_KBUILD=1
+        fi
+    done
+    if [ -f "$ROOT/driver/${CORV_KERNEL}" ]; then
+        if [ ! -e "$SRC/sys/arch/i386/conf/${CORV_KERNEL}" ] || \
+           ! cmp -s "$ROOT/driver/${CORV_KERNEL}" "$SRC/sys/arch/i386/conf/${CORV_KERNEL}"; then
+            cp "$ROOT/driver/${CORV_KERNEL}" "$SRC/sys/arch/i386/conf/${CORV_KERNEL}"
+            NEED_KBUILD=1
+        fi
+    fi
+    if [ ! -f "$KERNEL" ] || [ "$ROOT/driver/corv_mca.c" -nt "$KERNEL" ] || \
+       [ "$ROOT/driver/corvreg.h" -nt "$KERNEL" ]; then
+        NEED_KBUILD=1
+    fi
+    if [ "$NEED_KBUILD" -eq 1 ]; then
+        echo "==> Building ${CORV_KERNEL} kernel..."
+        (
+            cd "$SRC"
+            ./build.sh -U -u -m i386 -j "$NPROC" \
+                -O "$OBJ" -T "$TOOLS" -V MKCTF=no "kernel=${CORV_KERNEL}"
+        )
+    fi
+fi
 
 if [ ! -f "$KERNEL" ]; then
     echo "Error: kernel not found at $KERNEL (run build-test-iso.sh or build.sh kernel=${CORV_KERNEL} first)" >&2
@@ -57,6 +94,21 @@ if [ ! -x "$INSTALLBOOT" ]; then
     exit 1
 fi
 
+if [ -d "$SRC/sys/arch/i386/stand" ] && [ -x "$NBMAKE" ]; then
+    if { [ ! -f "$BOOTLOADER" ] && [ ! -f "$INTREE_BOOTLOADER" ]; } || \
+       { [ -f "$BOOTLOADER" ] && [ "$SRC/sys/arch/i386/stand/lib/getextmemx.c" -nt "$BOOTLOADER" ]; }; then
+        echo "==> Building patched /boot (biosboot with INT 15h AH=0xC7 fix)..."
+        (
+            cd "$SRC/sys/arch/i386/stand"
+            "$NBMAKE" obj >/dev/null
+            "$NBMAKE" -j "$NPROC" dependall >/dev/null
+        )
+    fi
+fi
+
+if [ ! -f "$BOOTXX" ] && [ -f "$OBJ_BOOTXX" ]; then
+    BOOTXX="$OBJ_BOOTXX"
+fi
 if [ ! -f "$BOOTXX" ]; then
     echo "Error: bootxx_ustarfs not found at $BOOTXX" >&2
     exit 1
@@ -86,7 +138,7 @@ cat > "$TMPDIR/boot.cfg" <<EOF
 banner=NetBSD/i386 IBM Corvette (0x8EFC) PS/2 Floppy (${CORV_KERNEL})
 menu=Boot ${CORV_KERNEL} (VGA console):consdev pc;boot netbsd -v
 menu=Boot ${CORV_KERNEL} (VGA, Model 95 disable fdc):consdev pc;userconf disable fdc;boot netbsd -v
-menu=Boot ${CORV_KERNEL} (VGA, force async NO_SYNC + disable fdc):consdev pc;userconf disable fdc;boot netbsd -vc
+menu=Boot ${CORV_KERNEL} (VGA, single-user + DDB + disable fdc):consdev pc;userconf disable fdc;boot netbsd -sv
 menu=Boot ${CORV_KERNEL} (Serial com0 9600):consdev com0;boot netbsd -v
 default=${DEFAULT_OPT}
 timeout=5
@@ -103,9 +155,13 @@ gzip -9 -n -c "$TMPDIR/netbsd.raw" > "$TMPDIR/netbsd"
 rm -f "$TMPDIR/netbsd.raw"
 
 echo "==> Creating ustarfs archive (boot, boot.cfg, netbsd)..."
-tar --format=ustar -C "$TMPDIR" -cf "$TMPDIR/archive.tar" boot boot.cfg netbsd
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+    tar --format=ustar -C "$TMPDIR" -cf "$TMPDIR/archive.tar" boot boot.cfg netbsd
+else
+    tar -C "$TMPDIR" -cf "$TMPDIR/archive.tar" boot boot.cfg netbsd
+fi
 
-ARCHIVE_SIZE="$(stat -c %s "$TMPDIR/archive.tar")"
+ARCHIVE_SIZE="$(wc -c < "$TMPDIR/archive.tar" | tr -d ' ')"
 TOTAL_USED=$((8192 + ARCHIVE_SIZE))
 if [ "$TOTAL_USED" -gt "$FLOPPY_BYTES" ]; then
     echo "Error: ustarfs payload (${TOTAL_USED} bytes) exceeds ${FLOPPY_KB} KB floppy (${FLOPPY_BYTES} bytes)" >&2
@@ -114,7 +170,7 @@ fi
 
 echo "==> Assembling ${FLOPPY_KB} KB bootable floppy (${TOTAL_USED}/${FLOPPY_BYTES} bytes used)..."
 rm -f "$OUT"
-truncate -s "$FLOPPY_BYTES" "$OUT"
+dd if=/dev/zero of="$OUT" bs=1024 count="$FLOPPY_KB" status=none
 dd if="$TMPDIR/archive.tar" of="$OUT" bs=512 seek=16 conv=notrunc status=none
 "$INSTALLBOOT" -v -m i386 -o "console=${CONSOLE},speed=9600" "$OUT" "$BOOTXX"
 

@@ -66,8 +66,8 @@ Fixed interrupt resource in `@8EFC.ADF`: `IRQ 14` (`0x0E`); Corvette can also re
 
 ### Attention Register Request Codes (Upper Nibble)
 - `0x10` — `IM_IMM_CMD` (Immediate Command)
-- `0x30` — `IM_SCB` (Standard 32-byte SCB)
-- `0x40` — `IM_LONG_SCB` (Long 48-byte SCB, used for `Send Other SCSI Command` `0x241F` / extended CDB)
+- `0x30` — `IM_SCB` (Standard 28-byte SCB)
+- `0x40` — `IM_LONG_SCB` (Long 36-byte SCB, used for `Send Other SCSI Command` `0x241F` / extended CDB)
 - `0xE0` — `IM_EOI` (End of Interrupt for LDN in lower nibble)
 
 ### Interrupt Status Codes (Upper Nibble)

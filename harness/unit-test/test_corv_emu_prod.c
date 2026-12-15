@@ -1002,7 +1002,100 @@ main(void)
 	assert(map_out[15] == (uint16_t)(0x8000u | 0x00f0u | (c->adapter_id[0] & 0x0f)));
 	printf("[PASS] E19 (Tier 3): CMD_DMA_PACING validation/GET_POS_INFO +0x0A & CMD_GET_LDN_MAP (0x2A) verified\n");
 
+	/* ---- E20 (H4a/c): Pending target IRQ drops late CMD_RESET & pre-EOI SCB submissions ---- */
+	corv_raise_irq(c, 0, IRQ_TYPE_SCB_COMPLETE); /* 0x10 in ISR */
+	corv_raise_irq(c, 2, IRQ_TYPE_SCB_COMPLETE); /* 0x12 queued in FIFO */
+	/* Late CMD_RESET on LDN 2 while 0x12 is queued must be silently dropped */
+	corv_io_writel(0, CMD_RESET, c);
+	corv_io_writeb(4, ATTN_IMM_CMD | 2, c);
+	/* Pre-EOI SCB submission on LDN 0 while 0x10 is held must also be silently dropped */
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = ENABLE_RD;
+	scb.lba_or_cdblen = 10;
+	scb.buf_addr = 0x11000;
+	scb.buf_len = 512;
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x28;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(!c->ldn[0].active);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 2));
+	corv_io_writeb(4, ATTN_EOI | 2, c);
+	assert(!(c->status & STATUS_IRQ) && g_irq_level == 0);
+	printf("[PASS] E20 (H4a/c): Pending target IRQ drops late CMD_RESET & pre-EOI SCB (zero duplicate 0xA0)\n");
+
+	/* ---- E21 (H4b): 64-bit S/G wraparound / >=16MB xfer & 16-bit slot >=16MB DMA rejected (0xE0) ---- */
+	g_phase1_calls = 0;
+	corv_sge_t wrap_sge[2] = {
+		{ .addr = 0x10000, .len = 0x80000100u },
+		{ .addr = 0x10200, .len = 0x80000100u } /* u64=0x100000200, u32 wraps to 512 */
+	};
+	memcpy(g_ram + 0x3000, wrap_sge, sizeof(wrap_sge));
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = ENABLE_PT;
+	scb.lba_or_cdblen = 10;
+	scb.buf_addr = 0x3000;
+	scb.buf_len = sizeof(wrap_sge);
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x2a;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | 0) && g_phase1_calls == 0);
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+
+	/* 16-bit MCA slot rejects >=16MB buffer address with 0xE0 & last_cmd_error=0x0c */
+	c->is_16bit_slot = 1;
+	c->last_cmd_error = 0;
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI;
+	scb.enable = ENABLE_RD;
+	scb.lba_or_cdblen = 10;
+	scb.buf_addr = 0x01000000u; /* 16 MB boundary */
+	scb.buf_len = 512;
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x28;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | 0) && c->last_cmd_error == 0x0c);
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	c->is_16bit_slot = 0;
+	printf("[PASS] E21 (H4b): 64-bit S/G wraparound/>=16MB & 16-bit slot >=16MB DMA rejected (0xE0)\n");
+
+	/* ---- E22 (H4c): Mismatched ATTN_EOI, shared-tsb_addr 0xF0 protection & CMD_ASSIGN non-HBA reject ---- */
+	/* CMD_ASSIGN on target LDN 0 (not 0xF) rejected with 0xE0 */
+	corv_io_writel(0, CMD_ASSIGN | (0u << 16) | (4u << 20), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+
+	/* Duplicate SCB sharing tsb_addr=0x2000 raises 0xF0 WITHOUT clobbering active TSB */
+	memset(g_ram + 0x2000, 0x00, sizeof(corv_tsb_t));
+	scb.buf_addr = 0x11000;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SEQ_ERR | 0));
+	memcpy(&tsb, g_ram + 0x2000, sizeof(tsb));
+	assert(tsb.cmd_error == 0x00); /* Active TSB untouched! */
+	/* Wrong-LDN EOI (LDN 5) must NOT pop LDN 0's 0xF0 */
+	corv_io_writeb(4, ATTN_EOI | 5, c);
+	assert((c->status & STATUS_IRQ) && corv_io_readb(6, c) == (IRQ_TYPE_SEQ_ERR | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	printf("[PASS] E22 (H4c): Wrong-LDN EOI ignored, shared-TSB 0xF0 protected & non-HBA ASSIGN rejected\n");
+
 	corv_close(c);
-	printf("ALL 19 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
+	printf("ALL 22 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
 	return 0;
 }

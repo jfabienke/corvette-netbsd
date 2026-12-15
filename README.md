@@ -28,7 +28,7 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 
 ### 1. Self-Contained Host Regression Suites (`./harness/unit-test/run-tests.sh`)
 
-Compiles and executes the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified **84/84 PASS** clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
+Compiles and executes the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified **93/93 PASS** clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
 
 ```text
 $ ./harness/unit-test/run-tests.sh
@@ -36,30 +36,23 @@ $ ./harness/unit-test/run-tests.sh
 ALL 13 CORVETTE SAFETY, CONCURRENCY & PROTOCOL TESTS PASSED.
 ==> [2/4] Production NetBSD driver regression suite (driver/corv_mca.c) [CC=cc]
 [PASS] T1..T24 (reset/DMA/abort/callout/LRU/POS2/R1-R14/F1-F6/cf_flags/PMF)
-[PASS] T25 (Tier 1): TSB cmd_err=0x21->XS_TIMEOUT, dev_err=0x01->XS_RESET & physical fault/trace/errlog
-[PASS] T26 (Tier 1): ABORT timeout -> Device Reset (0x0400 on ldn) recovers single LDN, preserves peer
-[PASS] T27 (Tier 1): ABORT + Device Reset timeout -> Soft Adapter Reset (0xAF) without BCR HW reset
-[PASS] T28 (Tier 1): corv_set_nosync_locked() issues FEATURE CONTROL (0x040C) with ext_rate 3 & 0
-[PASS] T29 (Tier 2): All 9 sc_stats hardware health counters verified
-[PASS] T30 (Tier 2): GET_POS_INFO rev/pacing/pos4b/VPD1 decoding & attach banner verified
-[PASS] T31 (Tier 2): SCB 0x07 HBA TSB readback on 0xEF ASSIGN & FEATURE_CTRL under sc_debug
-[PASS] T32 (Tier 3): corv_set_pacing_locked & corv_set_fw_timeout_locked range guards + commands
-[PASS] T33 (Tier 3): corv_audit_ldn_map_locked (SCB 0x2A) 0-mismatch parity & 6-way drift detection
-ALL 34 PRODUCTION DRIVER REGRESSION TESTS PASSED.
+[PASS] T25..T33 (Tiers 1-3: TSB/4-tier/nosync/sc_stats/VPD1/SCB-0x07/pacing/fw_timeout/ldn_audit)
+[PASS] T34 (C1): Post-submission timeouts on all 5 Tier 1-3 HBA commands reset HBA cleanly
+[PASS] T35 (H2b): nosync rejects busy/EIO without mutating state; SET_XFER_MODE sync-clear verified
+[PASS] T36 (H3): Populated CMD_FAIL during abort delivers SCSI_CHECK; Spock skips Phase 2 dev reset
+[PASS] T37 (H2a/M2): Post-HW-reset pacing/timeout restore, 0xFF ISR guard & undrained shutdown reset
+ALL 38 PRODUCTION DRIVER REGRESSION TESTS PASSED.
 ==> [3/4] Production 86Box emulator regression suite (scsi_corvette.c) [CC=cc]
-[PASS] E1..E15 (H1-H2/R3-R16/F1-F6/dual-bus/FIFO/17-SG/CDB)
-[PASS] E16 (Tier 1): CMD_RESET (0x0400) single-LDN & Soft Adapter Reset (0xAF) verified
-[PASS] E17 (Tier 1): CMD_FEATURE_CTRL (0x040C) sync clear, Separate 0xEF reject & Combined clamp
-[PASS] E18 (Tier 2): GET_POS_INFO VPD1 & SCB 0x07 HBA TSB readback (0x09/0x13/0x01) verified
-[PASS] E19 (Tier 3): CMD_DMA_PACING validation/GET_POS_INFO +0x0A & CMD_GET_LDN_MAP (0x2A) verified
-ALL 19 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
+[PASS] E1..E19 (H1-H2/R3-R16/F1-F6/dual-bus/FIFO/17-SG/CDB/Tiers 1-3)
+[PASS] E20 (H4a/c): Pending target IRQ drops late CMD_RESET & pre-EOI SCB (zero duplicate 0xA0)
+[PASS] E21 (H4b): 64-bit S/G wraparound/>=16MB & 16-bit slot >=16MB DMA rejected (0xE0)
+[PASS] E22 (H4c): Wrong-LDN EOI ignored, shared-TSB 0xF0 protected & non-HBA ASSIGN rejected
+ALL 22 PRODUCTION EMULATOR REGRESSION TESTS PASSED.
 ==> [4/4] Combined production driver <-> emulator integration suite [CC=cc]
-[PASS] I1..I14 (attach/64KB-17SG/Wide/erratum/RR/dual-bus/LRU/abort-race/odd-CDB/Combined)
-[PASS] I15 (Tier 1): Live 4-tier escalation (Device Reset preserves peer; Soft Adapter Reset avoids HW reset)
-[PASS] I16 (Tier 1): Live corv_set_nosync_locked() clears emulator sync_negotiated via 0x040C
-[PASS] I17 (Tier 2): Live VPD1 attach banner, sc_stats (evict/abort/dev/soft-reset) & SCB 0x07 readback
-[PASS] I18 (Tier 3): Live pacing=50, fw_timeout=120 & SCB 0x2A LDN audit (0 parity + drift detection)
-ALL 18 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
+[PASS] I1..I18 (attach/64KB-17SG/Wide/erratum/RR/dual-bus/LRU/abort-race/Tiers 1-3)
+[PASS] I19 (H2): Live post-HW-reset pacing=50/fw_timeout=180 restore & SET_XFER_MODE sync clear
+[PASS] I20 (H3a/H4a): Queued CHECK CONDITION abort race preserves peer; Phase 2 CMD_RESET race protects DMA
+ALL 20 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
 ==> ALL 4 HOST TEST SUITES PASSED.
 ```
 
@@ -86,7 +79,7 @@ c03bcde6 t corv_timeout
 ### 3. Self-Booting Live ISO & Bootable PS/2 Floppies (`build-test-iso.sh` / `build-test-floppy.sh`)
 
 - **ISO (`harness/stage3-release/build-test-iso.sh`)**: Defaults to `CORV_KERNEL=PS2_CORVETTE` (override with `CORV_KERNEL=GENERIC_CORVETTE`), packages the patched `/boot` (`getextmemx.c` `INT 15h AH=0xC7` fix), includes a Model 95 `userconf disable fdc` boot menu entry, and byte-verifies both `/netbsd` and `/boot` inside the ISO.
-- **Single-Disk PS/2 Floppies (`harness/stage3-release/build-test-floppy.sh`)**: Packages `bootxx_ustarfs`, patched `/boot`, `boot.cfg` (VGA, Model 95 `disable fdc`, async `-vc`, Serial com0), and gzip-9 `PS2_CORVETTE` into a single bootable `ustarfs` image — `FLOPPY_KB=1440` (default, stripped: `1,339,392 / 1,474,560` bytes, `135 KB` free, live-boot verified in `qemu-system-i386`) or `FLOPPY_KB=2880` (full DDB symbols: `1,544,192 / 2,949,120` bytes, `1.4 MB` free), with byte-for-byte archive verification.
+- **Single-Disk PS/2 Floppies (`harness/stage3-release/build-test-floppy.sh`)**: Packages `bootxx_ustarfs`, freshly built patched `/boot`, `boot.cfg` (VGA, Model 95 `disable fdc`, single-user + DDB `-sv`, Serial com0), and gzip-9 `PS2_CORVETTE` into a single bootable `ustarfs` image — `FLOPPY_KB=1440` (default, stripped) or `FLOPPY_KB=2880` (full DDB symbols), with byte-for-byte archive verification.
 
 ```text
 $ qemu-system-i386 -m 128 -nographic -cdrom build/netbsd-corvette-i386.iso -boot d

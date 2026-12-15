@@ -62,6 +62,16 @@
 #define CMD_FLAG_NO_SYNC        0x0040
 
 #define CORV_MAX_SG             17      /* Rev 0x77 hard S/G limit (0x88 B) */
+#define CORV_MAX_XFER_24BIT     0x00ffffffULL /* Cutlass 24-bit xfer limit */
+#define CORV_SLOT16_DMA_LIMIT   0x01000000ULL /* 16-bit MCA 24-bit addr limit */
+
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+static inline uint16_t corv_le16(uint16_t v) { return __builtin_bswap16(v); }
+static inline uint32_t corv_le32(uint32_t v) { return __builtin_bswap32(v); }
+#else
+static inline uint16_t corv_le16(uint16_t v) { return v; }
+static inline uint32_t corv_le32(uint32_t v) { return v; }
+#endif
 
 #define IRQ_TYPE_NONE           0x00
 #define IRQ_TYPE_SCB_COMPLETE   0x10
@@ -197,6 +207,61 @@ typedef struct {
     uint32_t fault_t4_io_count;
 } corvette_t;
 
+static int
+corv_dma_range_ok(const corvette_t *c, uint32_t addr, uint32_t len)
+{
+    uint64_t end = (uint64_t)addr + (uint64_t)len;
+    if (end > 0x100000000ULL)
+        return 0;
+    if (c->is_16bit_slot && (len > 0 ? end > CORV_SLOT16_DMA_LIMIT :
+        (uint64_t)addr >= CORV_SLOT16_DMA_LIMIT))
+        return 0;
+    return 1;
+}
+
+static void
+corv_dma_read_scb(uint32_t addr, corv_scb_t *scb)
+{
+    dma_bm_read(addr, (uint8_t *)scb, sizeof(*scb), 4);
+    scb->command       = corv_le16(scb->command);
+    scb->enable        = corv_le16(scb->enable);
+    scb->lba_or_cdblen = corv_le32(scb->lba_or_cdblen);
+    scb->buf_addr      = corv_le32(scb->buf_addr);
+    scb->buf_len       = corv_le32(scb->buf_len);
+    scb->tsb_addr      = corv_le32(scb->tsb_addr);
+    scb->chain_addr    = corv_le32(scb->chain_addr);
+}
+
+static void
+corv_dma_read_sge(uint32_t addr, corv_sge_t *sge)
+{
+    dma_bm_read(addr, (uint8_t *)sge, sizeof(*sge), 4);
+    sge->addr = corv_le32(sge->addr);
+    sge->len  = corv_le32(sge->len);
+}
+
+static void
+corv_serialize_tsb(const corv_tsb_t *src, corv_tsb_t *wire)
+{
+    *wire = *src;
+    wire->end_status           = corv_le16(src->end_status);
+    wire->retry_count          = corv_le16(src->retry_count);
+    wire->residual_byte_count  = corv_le32(src->residual_byte_count);
+    wire->sg_list_element_addr = corv_le32(src->sg_list_element_addr);
+    wire->status_len           = corv_le16(src->status_len);
+    wire->reserved2            = corv_le16(src->reserved2);
+    wire->reserved3            = corv_le16(src->reserved3);
+    wire->last_scb_addr        = corv_le32(src->last_scb_addr);
+}
+
+static void
+corv_dma_write_tsb(uint32_t addr, const corv_tsb_t *tsb)
+{
+    corv_tsb_t wire;
+    corv_serialize_tsb(tsb, &wire);
+    dma_bm_write(addr, (const uint8_t *)&wire, sizeof(wire), 4);
+}
+
 static void
 corv_irq_queue_clear(corvette_t *c)
 {
@@ -278,8 +343,11 @@ corv_exec_get_pos_info(corvette_t *c, const corv_scb_t *scb)
     if (!(c->pos_regs[2] & 0x01) || !(c->basic_ctrl & CTRL_DMA_ENA))
         return;
 
-    /* Rev 0x77 constraints: PT prohibited, buf_len in 1..256 */
-    if ((scb->enable & ENABLE_PT) || scb->buf_len == 0 || scb->buf_len > 256) {
+    /* Rev 0x77 constraints: PT prohibited, buf_len in 1..256, valid DMA addr */
+    if ((scb->enable & ENABLE_PT) || scb->buf_len == 0 || scb->buf_len > 256 ||
+        !corv_dma_range_ok(c, scb->buf_addr, scb->buf_len)) {
+        if (!corv_dma_range_ok(c, scb->buf_addr, scb->buf_len))
+            c->last_cmd_error = 0x0c;
         corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_ERR);
         return;
     }
@@ -291,26 +359,26 @@ corv_exec_get_pos_info(corvette_t *c, const corv_scb_t *scb)
     memset(&pi, 0, sizeof(pi));
 
     /* Exact IBM Corvette Microcode Rev 0x77 GET_POS_INFO layout */
-    pi.pos_id         = 0x8efc;
+    pi.pos_id         = corv_le16(0x8efc);
     pi.pos_3a         = c->pos_regs[3];
     pi.pos_2          = c->pos_regs[2];
     pi.int_level      = (uint8_t)c->irq;
     pi.pos_4a         = (uint8_t)((c->adapter_id[1] << 3) & 0x7e);
-    pi.connector_size = c->is_16bit_slot ? 0x1077 : 0x0077;
+    pi.connector_size = corv_le16(c->is_16bit_slot ? 0x1077 : 0x0077);
     pi.num_luns       = 0x20;   /* 32 (Rev 0x77 literal constant) */
     pi.num_puns       = 0x1e;   /* 30 (15 targets x 2 buses) */
     pi.pacing_factor  = c->pacing_factor; /* DMA pacing factor (25..100%) */
     pi.num_ldns       = 0x10;   /* 16 Locate Mode LDNs */
     pi.eoi_off        = 0x01;
     pi.max_busy       = 0x1e;
-    pi.cache_stat     = 0xffff;
+    pi.cache_stat     = corv_le16(0xffff);
     pi.pos_4b         = (uint8_t)((c->pos_regs[7] & ~0x08u) |
                         (c->separate_bus ? 0x08u : 0x00u));
     pi.pos_3b         = 0x00;
     pi.pos_6          = c->pos_regs[6];
     pi.pos_5          = c->pos_regs[5];
-    pi.max_overlap    = 0x00fa; /* 250 Move Mode slots */
-    pi.num_bus        = 0x0001; /* Move Mode capability word (NOT bus count) */
+    pi.max_overlap    = corv_le16(0x00fa); /* 250 Move Mode slots */
+    pi.num_bus        = corv_le16(0x0001); /* Move Mode capability word (NOT bus count) */
 
     memcpy(resp, &pi, sizeof(pi));
     if (scb->buf_len > 0x20) {
@@ -327,8 +395,11 @@ corv_exec_get_ldn_map(corvette_t *c, const corv_scb_t *scb)
     if (!(c->pos_regs[2] & 0x01) || !(c->basic_ctrl & CTRL_DMA_ENA))
         return;
 
-    /* Rev 0x77 constraints: PT prohibited, exact 32-byte buffer */
-    if ((scb->enable & ENABLE_PT) || scb->buf_len != 32u) {
+    /* Rev 0x77 constraints: PT prohibited, exact 32-byte buffer, valid DMA addr */
+    if ((scb->enable & ENABLE_PT) || scb->buf_len != 32u ||
+        !corv_dma_range_ok(c, scb->buf_addr, 32u)) {
+        if (!corv_dma_range_ok(c, scb->buf_addr, 32u))
+            c->last_cmd_error = 0x0c;
         corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_ERR);
         return;
     }
@@ -354,19 +425,18 @@ corv_exec_get_ldn_map(corvette_t *c, const corv_scb_t *scb)
     corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_SCB_COMPLETE);
 }
 
-static uint32_t
-corv_calc_payload_len(const corv_scb_t *scb)
+static uint64_t
+corv_calc_payload_len64(const corv_scb_t *scb)
 {
     if (!(scb->enable & ENABLE_PT))
-        return scb->buf_len;
+        return (uint64_t)scb->buf_len;
 
     uint32_t n_sge = scb->buf_len / (uint32_t)sizeof(corv_sge_t);
-    uint32_t total = 0;
+    uint64_t total = 0;
     for (uint32_t i = 0; i < n_sge; i++) {
         corv_sge_t sge;
-        dma_bm_read(scb->buf_addr + i * (uint32_t)sizeof(sge),
-                    (uint8_t *)&sge, sizeof(sge), 4);
-        total += sge.len;
+        corv_dma_read_sge(scb->buf_addr + i * (uint32_t)sizeof(sge), &sge);
+        total += (uint64_t)sge.len;
     }
     return total;
 }
@@ -389,7 +459,8 @@ corv_complete_ldn(corvette_t *c, int ldn)
     if (c->active_count > 0)
         c->active_count--;
 
-    uint32_t requested = corv_calc_payload_len(scb);
+    uint64_t req64 = corv_calc_payload_len64(scb);
+    uint32_t requested = (req64 > 0xffffffffULL) ? 0xffffffffu : (uint32_t)req64;
 
     if (c->fault_inject_live && bus == 0 && target == 4 &&
         (scb->u2.cdb[0] == 0x08 || scb->u2.cdb[0] == 0x0a ||
@@ -399,7 +470,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
             tsb.dev_status = 0x08; /* SCSI_BUSY */
             tsb.residual_byte_count = requested;
             if (scb->tsb_addr)
-                dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+                corv_dma_write_tsb(scb->tsb_addr, &tsb);
             corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
             return;
         }
@@ -409,7 +480,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
             tsb.dev_status = 0x02; /* SCSI_CHECK */
             tsb.residual_byte_count = requested;
             if (scb->tsb_addr)
-                dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+                corv_dma_write_tsb(scb->tsb_addr, &tsb);
             corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
             return;
         }
@@ -419,7 +490,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
         tsb.dev_status = 0x08; /* SCSI_BUSY */
         tsb.residual_byte_count = requested;
         if (scb->tsb_addr)
-            dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+            corv_dma_write_tsb(scb->tsb_addr, &tsb);
         corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
         return;
     }
@@ -429,7 +500,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
         tsb.dev_status = 0x02; /* SCSI_CHECK */
         tsb.residual_byte_count = requested;
         if (scb->tsb_addr)
-            dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+            corv_dma_write_tsb(scb->tsb_addr, &tsb);
         corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
         return;
     }
@@ -443,7 +514,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
         tsb.residual_byte_count = requested;
         tsb.last_scb_addr = scb_addr;
         if (scb->tsb_addr)
-            dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+            corv_dma_write_tsb(scb->tsb_addr, &tsb);
         corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
         return;
     }
@@ -479,7 +550,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
             tsb.residual_byte_count = requested;
             tsb.last_scb_addr = scb_addr;
             if (scb->tsb_addr)
-                dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+                corv_dma_write_tsb(scb->tsb_addr, &tsb);
             corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
             return;
         }
@@ -489,8 +560,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
             uint32_t off = 0;
             for (uint32_t i = 0; i < n_sge; i++) {
                 corv_sge_t sge;
-                dma_bm_read(scb->buf_addr + i * (uint32_t)sizeof(sge),
-                            (uint8_t *)&sge, sizeof(sge), 4);
+                corv_dma_read_sge(scb->buf_addr + i * (uint32_t)sizeof(sge), &sge);
                 if (off < dev_avail) {
                     uint32_t chunk = sge.len;
                     if (chunk > dev_avail - off)
@@ -532,7 +602,7 @@ corv_complete_ldn(corvette_t *c, int ldn)
                               (requested - transferred) : 0;
     tsb.last_scb_addr = scb_addr;
     if (scb->tsb_addr)
-        dma_bm_write(scb->tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+        corv_dma_write_tsb(scb->tsb_addr, &tsb);
 
     corv_raise_irq(c, ldn, (dev->status == SCSI_STATUS_OK) ?
                    IRQ_TYPE_SCB_COMPLETE : IRQ_TYPE_CMD_FAIL);
@@ -582,7 +652,21 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
     if (!(c->pos_regs[2] & 0x01) || !(c->basic_ctrl & CTRL_DMA_ENA))
         return;
 
-    dma_bm_read(scb_addr, (uint8_t *)&scb, sizeof(scb), 4);
+    /*
+     * Rev 0x77 Sequencing Rule 2: host must write EOI for an LDN's presented
+     * or queued interrupt before submitting a new SCB; submissions prior to
+     * EOI are silently dropped.
+     */
+    if (ldn < CORV_LDN_MAX && corv_ldn_has_pending_irq(c, ldn))
+        return;
+
+    if (!corv_dma_range_ok(c, scb_addr, (uint32_t)sizeof(scb))) {
+        c->last_cmd_error = 0x0c;
+        corv_raise_irq(c, ldn, IRQ_TYPE_CMD_ERR);
+        return;
+    }
+
+    corv_dma_read_scb(scb_addr, &scb);
 
     if (ldn == CORV_LDN_HBA && scb.command == CMD_GET_POS_INFO) {
         corv_exec_get_pos_info(c, &scb);
@@ -595,8 +679,16 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
         uint32_t len = (scb.buf_addr && scb.buf_len > 0 &&
                         scb.buf_len < (uint32_t)sizeof(c->hba_tsb)) ?
                        scb.buf_len : (uint32_t)sizeof(c->hba_tsb);
-        if (dst)
-            dma_bm_write(dst, (const uint8_t *)&c->hba_tsb, len, 4);
+        if (dst) {
+            corv_tsb_t wire;
+            if (!corv_dma_range_ok(c, dst, len)) {
+                c->last_cmd_error = 0x0c;
+                corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_ERR);
+                return;
+            }
+            corv_serialize_tsb(&c->hba_tsb, &wire);
+            dma_bm_write(dst, (const uint8_t *)&wire, len, 4);
+        }
         corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_SCB_COMPLETE);
         return;
     }
@@ -607,10 +699,17 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
         return;
     }
 
+    if (scb.tsb_addr &&
+        !corv_dma_range_ok(c, scb.tsb_addr, (uint32_t)sizeof(tsb))) {
+        c->last_cmd_error = 0x0c;
+        corv_raise_irq(c, ldn, IRQ_TYPE_CMD_ERR);
+        return;
+    }
+
     if (ldn >= CORV_LDN_MAX || !c->ldn[ldn].mapped) {
         tsb.cmd_error = 0x10; /* selection timeout */
         if (scb.tsb_addr)
-            dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+            corv_dma_write_tsb(scb.tsb_addr, &tsb);
         corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
         return;
     }
@@ -618,23 +717,59 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
     if (c->ldn[ldn].active) {
         tsb.cmd_error = 0x13; /* command sequence error: LDN already busy */
         tsb.last_scb_addr = scb_addr;
-        if (scb.tsb_addr)
-            dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+        /* Never clobber the active command's TSB when sharing tsb_addr */
+        if (scb.tsb_addr && scb.tsb_addr != c->ldn[ldn].pending_scb.tsb_addr)
+            corv_dma_write_tsb(scb.tsb_addr, &tsb);
         corv_raise_irq(c, ldn, IRQ_TYPE_SEQ_ERR);
         return;
     }
 
     /*
-     * Rev 0x77 Scatter-Gather hard limit: when PT=1 (ENABLE_PT), buf_len
-     * must be non-zero, a multiple of 8 bytes, and <= 17 * 8 (0x88 = 136B).
-     * Reject out-of-range S/G lists with ISR 0xE0 | ldn (no TSB written).
+     * Rev 0x77 Scatter-Gather & 24-bit (< 16 MB) transfer/slot DMA limits:
+     *  - PT=1: buf_len non-zero, multiple of 8, <= 17 * 8 (0x88 = 136B);
+     *    total 64-bit byte sum must be in 1..0x00FFFFFF (< 16 MB).
+     *  - PT=0: buf_len <= 0x00FFFFFF (< 16 MB).
+     *  - 16-bit MCA slot: all buffer/SGE addresses must lie below 16 MB.
      */
+    uint64_t xfer_len64 = 0;
     if (scb.enable & ENABLE_PT) {
         if (scb.buf_len == 0 || (scb.buf_len & 7u) != 0 ||
-            scb.buf_len > CORV_MAX_SG * (uint32_t)sizeof(corv_sge_t)) {
+            scb.buf_len > CORV_MAX_SG * (uint32_t)sizeof(corv_sge_t) ||
+            !corv_dma_range_ok(c, scb.buf_addr, scb.buf_len)) {
+            if (!corv_dma_range_ok(c, scb.buf_addr, scb.buf_len))
+                c->last_cmd_error = 0x0c;
             corv_raise_irq(c, ldn, IRQ_TYPE_CMD_ERR);
             return;
         }
+        uint32_t n_sge = scb.buf_len / (uint32_t)sizeof(corv_sge_t);
+        for (uint32_t i = 0; i < n_sge; i++) {
+            corv_sge_t sge;
+            corv_dma_read_sge(scb.buf_addr + i * (uint32_t)sizeof(sge), &sge);
+            if (!corv_dma_range_ok(c, sge.addr, sge.len)) {
+                c->last_cmd_error = 0x0c;
+                corv_raise_irq(c, ldn, IRQ_TYPE_CMD_ERR);
+                return;
+            }
+            xfer_len64 += (uint64_t)sge.len;
+            if (xfer_len64 > CORV_MAX_XFER_24BIT) {
+                corv_raise_irq(c, ldn, IRQ_TYPE_CMD_ERR);
+                return;
+            }
+        }
+        if (xfer_len64 == 0) {
+            corv_raise_irq(c, ldn, IRQ_TYPE_CMD_ERR);
+            return;
+        }
+    } else {
+        if (scb.buf_len > CORV_MAX_XFER_24BIT ||
+            (scb.buf_len > 0 &&
+             !corv_dma_range_ok(c, scb.buf_addr, scb.buf_len))) {
+            if (scb.buf_len <= CORV_MAX_XFER_24BIT)
+                c->last_cmd_error = 0x0c;
+            corv_raise_irq(c, ldn, IRQ_TYPE_CMD_ERR);
+            return;
+        }
+        xfer_len64 = scb.buf_len;
     }
 
     /*
@@ -663,24 +798,14 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
      * concurrent in-flight SCBs on other LDNs.
      */
     int is_write = !(scb.enable & ENABLE_RD);
-    uint32_t write_len = scb.buf_len;
-    if (is_write && (scb.enable & ENABLE_PT)) {
-        uint32_t n_sge = scb.buf_len / (uint32_t)sizeof(corv_sge_t);
-        write_len = 0;
-        for (uint32_t i = 0; i < n_sge; i++) {
-            corv_sge_t sge;
-            dma_bm_read(scb.buf_addr + i * (uint32_t)sizeof(sge),
-                        (uint8_t *)&sge, sizeof(sge), 4);
-            write_len += sge.len;
-        }
-    }
+    uint32_t write_len = (uint32_t)xfer_len64;
     if (c->fault_erratum_trap && is_write &&
         write_len > 0 && write_len < 4 && c->active_count > 0) {
         pclog("CORVETTE ERRATUM TRAP: %u-byte write on LDN %d with %d active!\n",
               write_len, ldn, c->active_count);
         tsb.cmd_error = 0xff;
         if (scb.tsb_addr)
-            dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
+            corv_dma_write_tsb(scb.tsb_addr, &tsb);
         corv_raise_irq(c, ldn, IRQ_TYPE_HW_FAILURE);
         return;
     } else if (is_write && write_len > 0 && write_len < 4) {
@@ -750,12 +875,31 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
             uint8_t req = val & 0xf0;
             int ldn = val & 0x0f;
             if (req == ATTN_EOI) {
-                c->status &= ~STATUS_IRQ;
-                picintclevel(1 << c->irq, &c->irq_state);
-                corv_rethink_irqs(c);
+                /*
+                 * Rev 0x77 Rule 3: EOI must match the LDN holding the
+                 * presented ISR. Mismatched EOI keeps the real head ISR
+                 * presented and faults an active wrongly-EOI'd LDN with 0xF0.
+                 */
+                if (c->status & STATUS_IRQ) {
+                    if ((c->irq_status & 0x0f) == ldn) {
+                        c->status &= ~STATUS_IRQ;
+                        picintclevel(1 << c->irq, &c->irq_state);
+                        corv_rethink_irqs(c);
+                    } else if (ldn < CORV_LDN_MAX && c->ldn[ldn].active) {
+                        c->ldn[ldn].active = 0;
+                        c->ldn[ldn].hung = 0;
+                        if (c->active_count > 0)
+                            c->active_count--;
+                        corv_raise_irq(c, ldn, IRQ_TYPE_SEQ_ERR);
+                    }
+                }
             } else if (req == ATTN_IMM_CMD) {
                 uint16_t cmd = (uint16_t)(c->cir & 0xffff);
                 if (cmd == CMD_ASSIGN) {
+                    if (ldn != CORV_LDN_HBA) {
+                        corv_raise_irq(c, ldn, IRQ_TYPE_CMD_ERR);
+                        break;
+                    }
                     int a_rem = (c->cir >> 23) & 0x01;
                     if (a_rem) {
                         /*
@@ -881,7 +1025,13 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                         corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_IMM_COMPLETE);
                     } else if (ldn < CORV_LDN_MAX) {
                         /* Device Reset (0x0400 on target LDN 0..14) */
-                        if (!c->ldn[ldn].mapped) {
+                        if (corv_ldn_has_pending_irq(c, ldn)) {
+                            /*
+                             * Rev 0x77 single-interrupt guarantee: if this LDN
+                             * already completed into ISR/irq_queue, drop late
+                             * CMD_RESET so no duplicate 0xA0 | ldn is queued.
+                             */
+                        } else if (!c->ldn[ldn].mapped) {
                             c->last_cmd_error = 0x0a; /* Unassigned LDN */
                             corv_raise_irq(c, ldn, IRQ_TYPE_CMD_FAIL);
                         } else if (c->ldn[ldn].active && c->ldn[ldn].hung &&

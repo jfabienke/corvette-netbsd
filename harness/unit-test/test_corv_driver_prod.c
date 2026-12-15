@@ -1833,6 +1833,150 @@ main(void)
 	mutex_exit(&sc.sc_lock);
 	printf("[PASS] T33 (Tier 3): corv_audit_ldn_map_locked (SCB 0x2A) 0-mismatch parity & 6-way drift detection\n");
 
-	printf("ALL 34 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T34 (C1): Post-submission ETIMEDOUT on all 5 Tier 1-3 HBA commands triggers HBA reset ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	g_hw.auto_imm_ack = true;
+	g_hw.hba_scb_raw = (const uint8_t *)&pool.scb[CORV_LDN_HBA];
+	mutex_enter(&sc.sc_lock);
+
+	/* 1. DMA_PACING (0x040D) timeout -> resets HBA, restores sc_pacing */
+	g_hw.auto_dma_pacing_ack = false;
+	assert(corv_set_pacing_locked(&sc, 50) == ETIMEDOUT);
+	assert(sc.sc_reset_gen == 1 && !sc.sc_offline && !sc.sc_hba_busy &&
+	    sc.sc_pacing == 100);
+
+	/* 2. FEATURE_CTRL fw_timeout (0x040C) timeout -> resets HBA */
+	g_hw.auto_feat_ctrl_ack = false;
+	assert(corv_set_fw_timeout_locked(&sc, 120) == ETIMEDOUT);
+	assert(sc.sc_reset_gen == 2 && !sc.sc_offline && !sc.sc_hba_busy &&
+	    sc.sc_fw_timeout == CORV_FEAT_DEFAULT_TIMEOUT);
+
+	/* 3. FEATURE_CTRL nosync (0x040C) timeout -> resets HBA, leaves sc_nosync unchanged */
+	assert(!sc.sc_nosync);
+	assert(corv_set_nosync_locked(&sc, true) == ETIMEDOUT);
+	assert(sc.sc_reset_gen == 3 && !sc.sc_offline && !sc.sc_hba_busy &&
+	    !sc.sc_nosync);
+
+	/* 4. GET_LDN_MAP (0x1C2A) timeout -> resets HBA so control-pool DMA is quiesced */
+	g_hw.auto_get_ldn_map_ok = false;
+	assert(corv_audit_ldn_map_locked(&sc, &mismatches) == ETIMEDOUT);
+	assert(sc.sc_reset_gen == 4 && !sc.sc_offline && !sc.sc_hba_busy);
+
+	/* 5. GET_COMPLETE (0x1C07) timeout inside rejected ASSIGN under sc_debug -> propagates ETIMEDOUT & resets */
+	sc.sc_debug = true;
+	g_hw.fail_assign_set_ef = true;
+	g_hw.auto_get_complete_ok = false;
+	assert(corv_alloc_ldn(&sc, 0, 4, 0) == -1);
+	assert(sc.sc_reset_gen == 5 && !sc.sc_offline && !sc.sc_hba_busy);
+	mutex_exit(&sc.sc_lock);
+	printf("[PASS] T34 (C1): Post-submission timeouts on all 5 Tier 1-3 HBA commands reset HBA cleanly\n");
+
+	/* ---- T35 (H2b): nosync busy/error preservation & SET_XFER_MODE deferred sync clear ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	g_hw.auto_imm_ack = true;
+	g_hw.auto_feat_ctrl_ack = true;
+	mutex_enter(&sc.sc_lock);
+	sc.sc_hba_busy = true;
+	assert(corv_set_nosync_locked(&sc, true) == EBUSY && !sc.sc_nosync);
+	sc.sc_hba_busy = false;
+	g_hw.fail_feat_ctrl_ef = true;
+	assert(corv_set_nosync_locked(&sc, true) == EIO && !sc.sc_nosync);
+	g_hw.fail_feat_ctrl_ef = false;
+	mutex_exit(&sc.sc_lock);
+
+	/* SET_XFER_MODE while sc_hba_busy defers 0x040C via sc_sync_clear_pending, drained on next request */
+	g_hw.feat_ctrl_cmd_count = 0;
+	sc.sc_hba_busy = true;
+	memset(&xm, 0, sizeof(xm));
+	xm.xm_target = 4;
+	xm.xm_mode = PERIPH_CAP_WIDE16; /* async */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_SET_XFER_MODE, &xm);
+	assert(sc.sc_sync_clear_pending && g_hw.feat_ctrl_cmd_count == 0);
+	sc.sc_hba_busy = false;
+	xs.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(!sc.sc_sync_clear_pending && g_hw.feat_ctrl_cmd_count == 1);
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	printf("[PASS] T35 (H2b): nosync rejects busy/EIO without mutating state; SET_XFER_MODE sync-clear verified\n");
+
+	/* ---- T36 (H3): Populated CMD_FAIL racing IM_ABORT preserves SCSI_CHECK; Spock skips Phase 2 Device Reset ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	g_hw.auto_imm_ack = true;
+	xs_t4 = xs; xs_t4.xs_periph = &periph; xs_t4.error = 0;
+	xs_t5 = xs; xs_t5.xs_periph = &periph5; xs_t5.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_t4); /* LDN 0 peer */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_t5); /* LDN 1 aborting */
+	sc.sc_ccbs[1].ccb_flags |= CORV_CCB_ABORTING;
+	pool.tsb[1].tsb_dev_status = SCSI_CHECK;
+	pool.tsb[1].tsb_residual = htole32(512);
+	pool.tsb[1].tsb_last_scb_addr = htole32(0x100);
+	hw_push_isr(CORV_ISR_CMD_FAIL | 1);
+	assert(corv_intr(&sc) == 1);
+	assert(xs_t5.error == XS_BUSY && xs_t5.status == SCSI_CHECK);
+	assert(sc.sc_ldn[0].ldn_busy && sc.sc_reset_gen == 0); /* Peer untouched! */
+	hw_push_isr(CORV_ISR_SCB_OK | 0);
+	assert(corv_intr(&sc) == 1);
+
+	/* Unpopulated 0xC0 (all-zero TSB = IM_ABORT bus failure) STILL escalates to reset */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_t5);
+	int b_ldn = sc.sc_ldn[0].ldn_busy ? 0 : 1;
+	sc.sc_ccbs[b_ldn].ccb_flags |= CORV_CCB_ABORTING;
+	g_hw.auto_soft_reset_ack = true;
+	hw_push_isr((uint8_t)(CORV_ISR_CMD_FAIL | b_ldn));
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_reset_gen == 1);
+
+	/* Spock (!sc_is_corvette): Phase 1 ABORT timeout escalates straight to HW reset (0 dev_resets) */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = false;
+	g_hw.auto_imm_ack = true;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	corv_timeout(&sc.sc_ccbs[0]); /* Phase 1: ABORT */
+	corv_timeout(&sc.sc_ccbs[0]); /* Escalates directly to HW reset (skips Device Reset!) */
+	assert(g_hw.abort_cmd_count == 1 && g_hw.dev_reset_cmd_count == 0 &&
+	    g_hw.hw_reset_count == 1 && sc.sc_reset_gen == 1);
+	printf("[PASS] T36 (H3): Populated CMD_FAIL during abort delivers SCSI_CHECK; Spock skips Phase 2 dev reset\n");
+
+	/* ---- T37 (H2a/M1/M2): Post-reset pacing/timeout restore, BSR 0xFF ISR guard, undrained shutdown reset ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	sc.sc_pacing = 50;
+	sc.sc_fw_timeout = 180;
+	g_hw.auto_imm_ack = true;
+	g_hw.auto_dma_pacing_ack = true;
+	g_hw.auto_feat_ctrl_ack = true;
+	mutex_enter(&sc.sc_lock);
+	corv_hba_reset_locked(&sc, CORV_LDN_HBA);
+	mutex_exit(&sc.sc_lock);
+	assert(!sc.sc_offline && sc.sc_pacing == 50 && sc.sc_fw_timeout == 180);
+	assert(g_hw.dma_pacing_cmd_count == 1 &&
+	    g_hw.last_dma_pacing_cir == (CORV_IMM_DMA_PACING | (50u << 16)));
+	assert(g_hw.feat_ctrl_cmd_count == 1 &&
+	    g_hw.last_feat_ctrl_cir ==
+	    (CORV_IMM_FEATURE_CTRL | (180u << 16) | (3u << 29)));
+
+	/* Online adapter reading 0xFF from pulled/disabled slot returns 0 immediately */
+	g_hw.floating_bus_ff = true;
+	assert(corv_intr(&sc) == 0);
+	g_hw.floating_bus_ff = false;
+
+	/* Undrained corv_shutdown() pulses CORV_BCR_HW_RESET before masking BCR=0 */
+	g_hw.hw_reset_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	assert(sc.sc_active_count == 1);
+	assert(corv_shutdown(sc.sc_dev, 0) == true);
+	assert(g_hw.hw_reset_count == 1 && g_hw.bcr == 0 && sc.sc_offline);
+	printf("[PASS] T37 (H2a/M2): Post-HW-reset pacing/timeout restore, 0xFF ISR guard & undrained shutdown reset\n");
+
+	printf("ALL 38 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

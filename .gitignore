@@ -5,6 +5,8 @@ build/
 *.img
 *.iso
 *.flp
+__pycache__/
+*.py[cod]
 
 # Dirty-room reverse-engineering collateral (never commit)
 dirty-room/
