@@ -15,7 +15,7 @@ Compared to minimal early bring-up prototypes (such as polled, read-only, single
 
 ## Workspace Layout
 
-- `docs/` — Hardware architecture, SCB/register programming specification, errata, and driver design (`SPEC.md`, `DRIVER_DESIGN.md`).
+- `docs/` — Hardware architecture, SCB/register programming specification, errata, driver design (`SPEC.md`, `DRIVER_DESIGN.md`), and the upstream NetBSD PS/2 bootloader `INT 15h AH=0xC7` convergence note (`PS2_BOOT_INT15_C7_BUG.md`).
 - `driver/` — NetBSD `sys/dev/mca/` driver sources (`corvreg.h`, `corv_mca.c`), `corv(4)` manpage, `PS2_CORVETTE` / `GENERIC_CORVETTE` / `GENERIC_CORVETTE_RS6000` configs, and `netbsd-mca-tree.patch` (including `mca32_bus_dma_tag`).
 - `harness/` — Stage 1 (`stage1-spock/`), Stage 2 (`stage2-corvette/`), Stage 3 (`stage3-release/`), and self-contained host regression tests (`unit-test/run-tests.sh` covering protocol, real `corv_mca.c`, and real `scsi_corvette.c`).
 - `refs/` — Upstream reference clones/snapshots (ignored by git):
@@ -172,6 +172,8 @@ S28_COLD_BOOT_PERSISTENCE_PASS
 === 86box.log erratum/error check ===
 No erratum/error entries in 86box.log
 ```
+
+> **Upstream NetBSD PS/2 Bootloader Convergence (`INT 15h AH=0xC7`)**: During Stage 2 bring-up on the emulated IBM PS/2 Model 80 Type 3, we independently hit and traced the same 23-year-old NetBSD `/boot` stack-buffer overflow (`bufps2` = 64 bytes vs IBM's 66/68-byte `INT 15h AH=0xC7` memory-map table in `getextmemx.c`, clobbering saved `%ebx` / `marks[]` so `startprog()` jumps to `0x00000000`) that Dave W. Plummer independently diagnosed on a physical IBM PS/2 Model 95. See [`docs/PS2_BOOT_INT15_C7_BUG.md`](docs/PS2_BOOT_INT15_C7_BUG.md) for the side-by-side trace, upstream C fix, and real-hardware Stage 3 notes (`fdc0` IRQ 6 and SCSI synchronous transfer).
 
 ## Roadmap
 
