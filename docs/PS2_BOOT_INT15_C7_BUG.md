@@ -56,8 +56,27 @@ Instrumenting `/boot` directly to VGA memory on real Model 95 hardware (and repr
 | Buffer shortfall | `bufps2` = 64 bytes (`2 + 32 + 30`) | `bufps2` = 64 bytes vs 66-byte min / 68-byte full table |
 | Workaround / Fix | Blocked `INT 15h AH=0xC7` in Stage 2 kickstart floppy (86Box harness only) | Increased `bufps2` allocation to 68 bytes (3-byte binary patch / C fix `__pad[34]`) |
 
-## 4. Upstream Fix & Stage 3 Physical Hardware Implications
+## 4. Applied Fix & Verification (`driver/netbsd-mca-tree.patch`)
 
-1. **NetBSD `/usr/mdec/boot` fix required for real PS/2 hardware**: Because stock NetBSD 11 `/usr/mdec/boot` triggers this overflow on real IBM PS/2 Model 80/90/95 systems (not only unconfigured NVRAM), Stage 3 physical-hardware boot media should patch `sys/arch/i386/stand/lib/getextmemx.c` to expand `bufps2` to at least 68 bytes (e.g., `uint8_t __pad[34];` or `uint8_t __pad[38];` for 72-byte safety margin) and rebuild `/usr/mdec/boot`.
-2. **PS/2 Model 95 `fdc0` level-triggered IRQ 6**: Plummer also hit an independent kernel issue with the floppy controller (`fdc0`) and MCA level-triggered IRQ 6 on the Model 95; disabling `fdc0` (via `userconf` `disable fdc` or `no fdc0` in a PS/2 kernel config) bypassed it.
-3. **SCSI synchronous transfer on real Corvette silicon**: Plummer noted resolving a SCSI synchronous transfer issue before completing full read/write boot on physical Corvette hardware — an important checkpoint to verify during Stage 3 testing on physical 80C186/Cutlass silicon.
+The fix is now applied in `driver/netbsd-mca-tree.patch` (`sys/arch/i386/stand/lib/getextmemx.c`) and staged by `harness/stage3-release/build-test-iso.sh`:
+
+1. **Stack-buffer overflow fix (`bufps2`: 64 -> 72 bytes)**:
+   - Expanded `bufps2.__pad` from `30` bytes (64 B total) to `38` bytes (72 B total), and zero-initialized `bufps2` with `memset(&bufps2, 0, sizeof(bufps2))` before calling `getextmemps2()`.
+   - Rebuilding `/usr/mdec/boot` and running with **unblocked native `INT 15h AH=0xC7`** immediately eliminated the `#UD` jump-to-`0x00000000` crash; `/boot` transferred control cleanly to `PS2_CORVETTE` at `0x00100000`.
+2. **Second bug caught during native `AH=0xC7` verification (unconfigured NVRAM wraparound)**:
+   - Once `/boot` survived `INT 15h AH=0xC7`, the kernel initially panicked in `init386()` with `panic: uvm_page_physload: start[40b] >= end[f0]`.
+   - Logging the raw table returned by the Model 80 Type 3 BIOS showed:
+     ```text
+     PS2 C7: len=32 dta=3fffc0 3fffc0 3fffc0 3fffc0 1c00 0 3fffc0 3fffc0 extmem=7c00
+     ```
+   - With unconfigured 8 KB extended NVRAM (`0xFF`s), IBM's BIOS computed `0xFFFF * 64 KB = 0x3fffc0` KB (4 GB - 64 KB). Unlike `getextmem2()` (`INT 15h AX=0xE801`), which already checked `buf[0] <= 15 * 1024`, `getextmemps2()` accepted `bufps2.dta[0]` unconditionally — overwriting the valid `0x7c00` KB (31 MB) from `E801` and wrapping 32-bit `0x00100000 + (0x3fffc0 << 10)` to `0x000f0000` (`pfn 0xf0`).
+   - Added the matching `bufps2.dta[0] <= 15 * 1024` and `bufps2.dta[1] <= (0x3ff000U - 16 * 1024)` bounds checks to `getextmemx.c`.
+3. **Verified End-to-End in Stage 2 86Box (`INT 15h AH=0xC7` unblocked)**:
+   - Rebuilt `/usr/mdec/boot`, updated `netbsd-esdi-boot.img` and `netbsd-corv-root.img`, and ran `run_s28_cold.py` with native IBM `INT 15h AH=0xC7` completely unblocked.
+   - `NetBSD 11.99.11 (PS2_CORVETTE)` booted cleanly with `total memory = 32380 KB`, attached `corv0` (`32-bit zero-copy DMA`) and `sd0`/`sd1`/`sd2`, mounted root on `sd0a`, and passed full cold-boot `fsck_ffs -fy` + `cksum` + `sha256` verification (`S28_COLD_BOOT_PERSISTENCE_PASS`, `RC=0`, zero erratum/error entries in `86box.log`).
+
+## 5. Additional Stage 3 Real-Hardware Notes
+
+1. **PS/2 Model 95 `fdc0` level-triggered IRQ 6**: Plummer also hit an independent kernel issue with the floppy controller (`fdc0`) and MCA level-triggered IRQ 6 on the Model 95. `driver/PS2_CORVETTE` documents the `userconf disable fdc` boot-prompt workaround and an optional `#no fdc0 at isa?` toggle for Model 95 builds.
+2. **SCSI synchronous transfer on real Corvette silicon**: Plummer noted resolving a SCSI synchronous transfer issue before completing full read/write boot on physical Corvette hardware. `driver/corvreg.h` already defines `CORV_CMD_NO_SYNC` (`0x0040`) and `CORV_CMD_NO_DISCONNECT` (`0x0080`) for SCB command-word control if physical 80C186/Cutlass silicon requires disabling synchronous negotiation during Stage 3 bring-up.
+

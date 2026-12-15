@@ -38,6 +38,59 @@ index 82dd1b1ac..c9fd3dc36 100644
  /* Updated in mca_busprobe() if appropriate. */
  int MCA_system = 0;
  
+diff --git a/sys/arch/i386/stand/lib/getextmemx.c b/sys/arch/i386/stand/lib/getextmemx.c
+index edba439d3..fa234b8b7 100644
+--- a/sys/arch/i386/stand/lib/getextmemx.c
++++ b/sys/arch/i386/stand/lib/getextmemx.c
+@@ -48,8 +48,14 @@ getextmemx(void)
+ 	struct {
+ 		uint16_t len;
+ 		uint32_t dta[8];
+-		/* pad to 64 bytes - without this, machine would reset */
+-		uint8_t __pad[30];
++		/*
++		 * IBM PS/2 INT 15h AH=C7h (Return Memory-Map Information) writes
++		 * at least 66 bytes (68 bytes including the 2-byte length word).
++		 * The old 64-byte buffer (__pad[30]) overflowed onto saved %ebx
++		 * (marks[]) in exec_netbsd() on PS/2 Model 80/95, causing
++		 * startprog() to jump to 0x00000000 and reset. Pad to 72 bytes.
++		 */
++		uint8_t __pad[38];
+ 	} __packed bufps2;
+ #endif
+ 
+@@ -84,12 +90,26 @@ getextmemx(void)
+ 
+ #ifdef SUPPORT_PS2
+ 	/* use local memory information from RETURN MEMORY-MAP INFORMATION */
++	memset(&bufps2, 0, sizeof(bufps2));
+ 	if (!getextmemps2((void *) &bufps2)) {
+-		int help = bufps2.dta[0];
+-		if (help == 15 * 1024)
+-			help += bufps2.dta[1];
+-		if (extmem < help)
+-			extmem = help;
++#ifdef DEBUG_MEMSIZE
++		printf("extmemps2: len=%u %xk + %xk\n",
++		    bufps2.len, bufps2.dta[0], bufps2.dta[1]);
++#endif
++		/*
++		 * dta[0] is local memory between 1 MB and 16 MB (<= 15 MB);
++		 * dta[1] is local memory between 16 MB and 4 GB. Guard against
++		 * unconfigured 8 KB NVRAM (0xFF -> 0x3fffc0 KB) wrapping 32-bit
++		 * address math in init386().
++		 */
++		if (bufps2.dta[0] <= 15 * 1024) {
++			int help = (int)bufps2.dta[0];
++			if (help == 15 * 1024 &&
++			    bufps2.dta[1] <= (0x3ff000U - 16 * 1024))
++				help += (int)bufps2.dta[1];
++			if (extmem < help)
++				extmem = help;
++		}
+ 	}
+ #endif
+ 
 diff --git a/sys/dev/mca/files.mca b/sys/dev/mca/files.mca
 index 15ccea33d..37e8f9788 100644
 --- a/sys/dev/mca/files.mca

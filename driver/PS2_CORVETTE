@@ -13,3 +13,10 @@ options 	DDB_ONPANIC=1
 # IBM Corvette / Spock MCA SCSI HBA
 corv*		at mca? slot ?
 scsibus*	at corv?
+
+# Real-hardware PS/2 Model 95 note:
+# On physical PS/2 Model 95 systems, fdc0 can conflict with MCA level-triggered
+# IRQ 6 during boot. Either pass `userconf disable fdc` at the boot prompt or
+# uncomment the line below when building a Model 95-specific kernel:
+#no fdc0		at isa?
+

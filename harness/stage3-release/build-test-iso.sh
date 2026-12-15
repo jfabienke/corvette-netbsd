@@ -59,13 +59,17 @@ if [ ! -f "$BOOTXX" ]; then
 fi
 
 mkdir -p "$STAGE"
-if [ ! -f "$STAGE/boot" ]; then
-    if [ -f "$BOOTLOADER" ]; then
-        cp "$BOOTLOADER" "$STAGE/boot"
-    else
-        echo "Error: NetBSD /boot bootloader not found in $STAGE or $BOOTLOADER" >&2
-        exit 1
-    fi
+if [ -f "$BOOTLOADER" ]; then
+    echo "==> Staging patched /boot bootloader from $BOOTLOADER..."
+    rm -f "$STAGE/boot"
+    cp "$BOOTLOADER" "$STAGE/boot"
+elif [ -f "$SRC/sys/arch/i386/stand/boot/biosboot/boot" ]; then
+    echo "==> Staging patched /boot bootloader from in-tree biosboot/boot..."
+    rm -f "$STAGE/boot"
+    cp "$SRC/sys/arch/i386/stand/boot/biosboot/boot" "$STAGE/boot"
+elif [ ! -f "$STAGE/boot" ]; then
+    echo "Error: NetBSD /boot bootloader not found in $STAGE or $BOOTLOADER" >&2
+    exit 1
 fi
 
 if [ ! -f "$STAGE/boot.cfg" ]; then
