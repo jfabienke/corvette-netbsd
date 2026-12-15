@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 402" width="100%" role="img" aria-label="Green-on-black CRT console showing linked corv_ symbols in NetBSD GENERIC_CORVETTE kernel">
+  <defs>
+    <linearGradient id="bezel-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b201d"/>
+      <stop offset="50%" stop-color="#121614"/>
+      <stop offset="100%" stop-color="#0b0e0c"/>
+    </linearGradient>
+    <radialGradient id="crt-phosphor-bg" cx="50%" cy="46%" r="68%">
+      <stop offset="0%" stop-color="#07160b"/>
+      <stop offset="68%" stop-color="#040c06"/>
+      <stop offset="100%" stop-color="#020503"/>
+    </radialGradient>
+    <linearGradient id="crt-sheen" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#b8ffd0" stop-opacity="0.035"/>
+      <stop offset="38%" stop-color="#b8ffd0" stop-opacity="0.008"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.16"/>
+    </linearGradient>
+    <pattern id="crt-scanlines" width="8" height="3" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="8" height="2" fill="#2aff68" fill-opacity="0.012"/>
+      <rect x="0" y="2" width="8" height="1" fill="#000000" fill-opacity="0.30"/>
+    </pattern>
+    <filter id="phosphor-bloom" x="-4%" y="-18%" width="108%" height="136%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="1.25" result="halo"/>
+      <feComponentTransfer in="halo" result="soft-halo">
+        <feFuncA type="linear" slope="0.40"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode in="soft-halo"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="led-glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="tube-clip">
+      <rect x="22" y="20" width="956" height="352" rx="13"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer CRT Monitor Housing -->
+  <rect x="1.5" y="1.5" width="997" height="399" rx="18" fill="url(#bezel-grad)" stroke="#2c352f" stroke-width="1.5"/>
+
+  <!-- Recessed Inner Bezel Lip -->
+  <rect x="19" y="17" width="962" height="358" rx="15" fill="#060807" stroke="#222a24" stroke-width="1.2"/>
+
+  <!-- P39 Green Phosphor Glass Tube -->
+  <g clip-path="url(#tube-clip)">
+    <rect x="22" y="20" width="956" height="352" fill="url(#crt-phosphor-bg)"/>
+    <g xml:space="preserve" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="13" filter="url(#phosphor-bloom)">
+      <text xml:space="preserve" x="44" y="57"><tspan fill="#9effb3" font-weight="700">$&#160;</tspan><tspan fill="#9effb3">i486--netbsdelf-nm&#160;build/obj-i386/sys/arch/i386/compile/GENERIC_CORVETTE/netbsd&#160;|&#160;rg&#160;&quot;corv_&quot;</tspan></text>
+      <text xml:space="preserve" x="44" y="76"><tspan fill="#1fa845">c03bd29e&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_assign_ldn.isra.0</tspan></text>
+      <text xml:space="preserve" x="44" y="95"><tspan fill="#1fa845">c13dac54&#160;</tspan><tspan fill="#9effb3" font-weight="700">r&#160;</tspan><tspan fill="#29d857">corv_attrs</tspan></text>
+      <text xml:space="preserve" x="44" y="114"><tspan fill="#1fa845">c178bf80&#160;</tspan><tspan fill="#9effb3" font-weight="700">D&#160;</tspan><tspan fill="#52ff7e">corv_cd</tspan></text>
+      <text xml:space="preserve" x="44" y="133"><tspan fill="#1fa845">c13d8acc&#160;</tspan><tspan fill="#9effb3" font-weight="700">r&#160;</tspan><tspan fill="#29d857">corv_cfattachinit</tspan></text>
+      <text xml:space="preserve" x="44" y="152"><tspan fill="#1fa845">c03be41c&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_intr</tspan></text>
+      <text xml:space="preserve" x="44" y="171"><tspan fill="#1fa845">c03bceee&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_intr_locked.part.0</tspan></text>
+      <text xml:space="preserve" x="44" y="190"><tspan fill="#1fa845">c03bcd46&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_issue_cmd</tspan></text>
+      <text xml:space="preserve" x="44" y="209"><tspan fill="#1fa845">c03bd31f&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_mca_attach</tspan></text>
+      <text xml:space="preserve" x="44" y="228"><tspan fill="#1fa845">c1719e20&#160;</tspan><tspan fill="#9effb3" font-weight="700">D&#160;</tspan><tspan fill="#52ff7e">corv_mca_ca</tspan></text>
+      <text xml:space="preserve" x="44" y="247"><tspan fill="#1fa845">c03bcd00&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_mca_match</tspan></text>
+      <text xml:space="preserve" x="44" y="266"><tspan fill="#1fa845">c03bcd27&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_minphys</tspan></text>
+      <text xml:space="preserve" x="44" y="285"><tspan fill="#1fa845">c03bd1f3&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_poll_hba.constprop.0</tspan></text>
+      <text xml:space="preserve" x="44" y="304"><tspan fill="#1fa845">c03bdbb1&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_scsipi_request</tspan></text>
+      <text xml:space="preserve" x="44" y="323"><tspan fill="#1fa845">c03bcde6&#160;</tspan><tspan fill="#9effb3" font-weight="700">t&#160;</tspan><tspan fill="#52ff7e">corv_timeout</tspan></text>
+      <text xml:space="preserve" x="44" y="342"><tspan fill="#9effb3" font-weight="700">$&#160;</tspan></text>
+      <rect x="60" y="331" width="8" height="14" rx="1" fill="#9effb3"><animate attributeName="opacity" values="0.95;0.95;0.10;0.10" keyTimes="0;0.52;0.58;1" dur="1.15s" repeatCount="indefinite"/></rect>
+    </g>
+    <!-- Horizontal Raster Scanlines & Subtle Glass Curvature Vignette -->
+    <rect x="22" y="20" width="956" height="352" fill="url(#crt-scanlines)"/>
+    <rect x="22" y="20" width="956" height="352" fill="url(#crt-sheen)"/>
+  </g>
+
+  <!-- Tube Glass Rim Shadow -->
+  <rect x="22" y="20" width="956" height="352" rx="13" fill="none" stroke="#183320" stroke-opacity="0.55" stroke-width="1.2"/>
+
+  <!-- Monitor Bezel Silk-Screen Label & Power Indicator LED -->
+  <text xml:space="preserve" x="30" y="391" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="10.5" letter-spacing="1.2" fill="#67786c">NETBSD/I386&#160;TOOLCHAIN&#160;CONSOLE&#160;&#160;•&#160;&#160;GENERIC_CORVETTE&#160;LINKED&#160;SYMBOLS</text>
+  <text x="924" y="391" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="9.5" letter-spacing="1.0" fill="#58665c">PWR</text>
+  <rect x="956" y="383" width="14" height="6" rx="2" fill="#3dff74" filter="url(#led-glow)"/>
+</svg>

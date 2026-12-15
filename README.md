@@ -108,6 +108,13 @@ Dave W. Plummer independently brought up NetBSD 11.1 on a physical 64 MiB IBM PS
 
 Compiles and executes the wire-protocol suite and the **actual production** `driver/corv_mca.c` and `harness/stage2-corvette/scsi_corvette.c` code with `-Wall -Wextra -Werror` (`CC="${CC:-cc}"`, verified **96/96 PASS** clean under GCC, Clang, and ASan/UBSan; zero external `refs/` required):
 
+<p align="center">
+  <img src="docs/assets/console-host-tests.svg" alt="Green-on-black CRT console showing all 4 host test suites (96/96 tests) passing" width="100%">
+</p>
+
+<details>
+<summary>Plain-text console transcript</summary>
+
 ```text
 $ ./harness/unit-test/run-tests.sh
 ==> [1/4] Wire-protocol & erratum suite (test_corv_protocol.c) [CC=cc]
@@ -131,7 +138,16 @@ ALL 21 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.
 ==> ALL 4 HOST TEST SUITES PASSED.
 ```
 
+</details>
+
 ### 2. NetBSD-current (`i386`) Kernel Compilation & Linked Symbols (`GENERIC_CORVETTE`)
+
+<p align="center">
+  <img src="docs/assets/console-kernel-symbols.svg" alt="Green-on-black CRT console showing linked corv_ symbols in NetBSD GENERIC_CORVETTE kernel" width="100%">
+</p>
+
+<details>
+<summary>Plain-text console transcript</summary>
 
 ```text
 $ i486--netbsdelf-nm build/obj-i386/sys/arch/i386/compile/GENERIC_CORVETTE/netbsd | rg "corv_"
@@ -151,6 +167,8 @@ c03bdbb1 t corv_scsipi_request
 c03bcde6 t corv_timeout
 ```
 
+</details>
+
 ### 3. Stage 1 Spock (`0x8EFF`) & Stage 2 Corvette (`0x8EFC`) Full-System 86Box Validation
 
 | Stage | Acceptance Criteria | Result |
@@ -167,6 +185,13 @@ c03bcde6 t corv_timeout
 | **S2.9 — Live Faults & Shutdown** | Live-kernel `SCSI_BUSY`, `CHECK CONDITION`, 60s `corv_timeout()` + `IM_ABORT_IMM_CMD` recovery mid-I/O, 1 MB R/W `cmp`, `fsck_ffs -fn` clean, and clean `pmf corv_shutdown()` `halt` (`scsibus1` + `scsibus0` detached) | **PASS** |
 
 Live NetBSD 11.99.11 hardened Stage 2 acceptance capture (`run_stage2_acceptance.py`):
+
+<p align="center">
+  <img src="docs/assets/console-stage2-boot.svg" alt="NetBSD 11.99.11 PS2_CORVETTE green-on-black CRT boot and Stage 2 acceptance console output" width="100%">
+</p>
+
+<details>
+<summary>Plain-text console transcript</summary>
 
 ```text
 [   1.0000000] NetBSD 11.99.11 (PS2_CORVETTE) #9: Tue Dec 15 12:34:14 UTC 2026
@@ -199,3 +224,5 @@ STAGE2_HARDENED_ACCEPTANCE_PASS
 CORV_DMESG_CLEAN_OK
 === STAGE 2 HARDENED ACCEPTANCE SUITE: ALL CHECKS PASSED ===
 ```
+
+</details>

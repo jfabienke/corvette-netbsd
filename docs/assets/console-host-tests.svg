@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 497" width="100%" role="img" aria-label="Green-on-black CRT console showing all 4 host test suites (96/96 tests) passing">
+  <defs>
+    <linearGradient id="bezel-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b201d"/>
+      <stop offset="50%" stop-color="#121614"/>
+      <stop offset="100%" stop-color="#0b0e0c"/>
+    </linearGradient>
+    <radialGradient id="crt-phosphor-bg" cx="50%" cy="46%" r="68%">
+      <stop offset="0%" stop-color="#07160b"/>
+      <stop offset="68%" stop-color="#040c06"/>
+      <stop offset="100%" stop-color="#020503"/>
+    </radialGradient>
+    <linearGradient id="crt-sheen" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#b8ffd0" stop-opacity="0.035"/>
+      <stop offset="38%" stop-color="#b8ffd0" stop-opacity="0.008"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.16"/>
+    </linearGradient>
+    <pattern id="crt-scanlines" width="8" height="3" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="8" height="2" fill="#2aff68" fill-opacity="0.012"/>
+      <rect x="0" y="2" width="8" height="1" fill="#000000" fill-opacity="0.30"/>
+    </pattern>
+    <filter id="phosphor-bloom" x="-4%" y="-18%" width="108%" height="136%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="1.25" result="halo"/>
+      <feComponentTransfer in="halo" result="soft-halo">
+        <feFuncA type="linear" slope="0.40"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode in="soft-halo"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="led-glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="tube-clip">
+      <rect x="22" y="20" width="956" height="447" rx="13"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer CRT Monitor Housing -->
+  <rect x="1.5" y="1.5" width="997" height="494" rx="18" fill="url(#bezel-grad)" stroke="#2c352f" stroke-width="1.5"/>
+
+  <!-- Recessed Inner Bezel Lip -->
+  <rect x="19" y="17" width="962" height="453" rx="15" fill="#060807" stroke="#222a24" stroke-width="1.2"/>
+
+  <!-- P39 Green Phosphor Glass Tube -->
+  <g clip-path="url(#tube-clip)">
+    <rect x="22" y="20" width="956" height="447" fill="url(#crt-phosphor-bg)"/>
+    <g xml:space="preserve" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="13" filter="url(#phosphor-bloom)">
+      <text xml:space="preserve" x="44" y="57"><tspan fill="#9effb3" font-weight="700">$&#160;</tspan><tspan fill="#9effb3">./harness/unit-test/run-tests.sh</tspan></text>
+      <text xml:space="preserve" x="44" y="76"><tspan fill="#52ff7e" font-weight="700">==&gt;&#160;[1/4]&#160;Wire-protocol&#160;&amp;&#160;erratum&#160;suite&#160;(test_corv_protocol.c)&#160;[CC=cc]</tspan></text>
+      <text xml:space="preserve" x="44" y="95"><tspan fill="#52ff7e" font-weight="700">ALL&#160;13&#160;CORVETTE&#160;SAFETY,&#160;CONCURRENCY&#160;&amp;&#160;PROTOCOL&#160;TESTS&#160;PASSED.</tspan></text>
+      <text xml:space="preserve" x="44" y="114"><tspan fill="#52ff7e" font-weight="700">==&gt;&#160;[2/4]&#160;Production&#160;NetBSD&#160;driver&#160;regression&#160;suite&#160;(driver/corv_mca.c)&#160;[CC=cc]</tspan></text>
+      <text xml:space="preserve" x="44" y="133"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;T1..T24&#160;(reset/DMA/abort/callout/LRU/POS2/R1-R14/F1-F6/cf_flags/PMF)</tspan></text>
+      <text xml:space="preserve" x="44" y="152"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;T25..T33&#160;(Tiers&#160;1-3:&#160;TSB/4-tier/nosync/sc_stats/VPD1/SCB-0x07/pacing/fw_timeout/ldn_audit)</tspan></text>
+      <text xml:space="preserve" x="44" y="171"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;T34..T37&#160;(C1/H2/H3/M2:&#160;HBA&#160;timeouts,&#160;nosync/SET_XFER_MODE,&#160;CMD_FAIL&#160;abort,&#160;reset&#160;restore)</tspan></text>
+      <text xml:space="preserve" x="44" y="190"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;T38&#160;(F7/F8/F10):&#160;Transient&#160;0x3F-&gt;0x0F&#160;POST&#160;drain,&#160;Spock&#160;CMD_FAIL&#160;abort&#160;&amp;&#160;F10&#160;pacing-&gt;ASSIGN&#160;verified</tspan></text>
+      <text xml:space="preserve" x="44" y="209"><tspan fill="#52ff7e" font-weight="700">ALL&#160;39&#160;PRODUCTION&#160;DRIVER&#160;REGRESSION&#160;TESTS&#160;PASSED.</tspan></text>
+      <text xml:space="preserve" x="44" y="228"><tspan fill="#52ff7e" font-weight="700">==&gt;&#160;[3/4]&#160;Production&#160;86Box&#160;emulator&#160;regression&#160;suite&#160;(scsi_corvette.c)&#160;[CC=cc]</tspan></text>
+      <text xml:space="preserve" x="44" y="247"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;E1..E19&#160;(H1-H2/R3-R16/F1-F6/dual-bus/FIFO/17-SG/CDB/Tiers&#160;1-3)</tspan></text>
+      <text xml:space="preserve" x="44" y="266"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;E20..E22&#160;(H4a-c:&#160;late&#160;CMD_RESET/SCB&#160;drop,&#160;64-bit&#160;S/G&#160;&amp;&#160;16-bit&#160;DMA&#160;limits,&#160;EOI/0xF0/ASSIGN&#160;guards)</tspan></text>
+      <text xml:space="preserve" x="44" y="285"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;E23&#160;(F7):&#160;Transient&#160;0x3F&#160;-&gt;&#160;0x0F&#160;POST&#160;FIFO&#160;sequence&#160;verified&#160;across&#160;EOI</tspan></text>
+      <text xml:space="preserve" x="44" y="304"><tspan fill="#52ff7e" font-weight="700">ALL&#160;23&#160;PRODUCTION&#160;EMULATOR&#160;REGRESSION&#160;TESTS&#160;PASSED.</tspan></text>
+      <text xml:space="preserve" x="44" y="323"><tspan fill="#52ff7e" font-weight="700">==&gt;&#160;[4/4]&#160;Combined&#160;production&#160;driver&#160;&lt;-&gt;&#160;emulator&#160;integration&#160;suite&#160;[CC=cc]</tspan></text>
+      <text xml:space="preserve" x="44" y="342"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;I1..I18&#160;(attach/64KB-17SG/Wide/erratum/RR/dual-bus/LRU/abort-race/Tiers&#160;1-3)</tspan></text>
+      <text xml:space="preserve" x="44" y="361"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;I19..I20&#160;(H2/H3a/H4a:&#160;post-HW-reset&#160;pacing/timeout&#160;restore,&#160;CHECK&#160;CONDITION&#160;&amp;&#160;CMD_RESET&#160;races)</tspan></text>
+      <text xml:space="preserve" x="44" y="380"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#29d857">&#160;I21&#160;(F7/F9):&#160;Transient&#160;0x3F-&gt;0x0F&#160;POST&#160;recovery&#160;stays&#160;online&#160;+&#160;dual-bus&#160;R/W&#160;+&#160;LDN&#160;audit=0</tspan></text>
+      <text xml:space="preserve" x="44" y="399"><tspan fill="#52ff7e" font-weight="700">ALL&#160;21&#160;COMBINED&#160;DRIVER-EMULATOR&#160;INTEGRATION&#160;TESTS&#160;PASSED.</tspan></text>
+      <text xml:space="preserve" x="44" y="418"><tspan fill="#9effb3" font-weight="700">==&gt;&#160;ALL&#160;4&#160;HOST&#160;TEST&#160;SUITES&#160;PASSED.</tspan></text>
+      <text xml:space="preserve" x="44" y="437"><tspan fill="#9effb3" font-weight="700">$&#160;</tspan></text>
+      <rect x="60" y="426" width="8" height="14" rx="1" fill="#9effb3"><animate attributeName="opacity" values="0.95;0.95;0.10;0.10" keyTimes="0;0.52;0.58;1" dur="1.15s" repeatCount="indefinite"/></rect>
+    </g>
+    <!-- Horizontal Raster Scanlines & Subtle Glass Curvature Vignette -->
+    <rect x="22" y="20" width="956" height="447" fill="url(#crt-scanlines)"/>
+    <rect x="22" y="20" width="956" height="447" fill="url(#crt-sheen)"/>
+  </g>
+
+  <!-- Tube Glass Rim Shadow -->
+  <rect x="22" y="20" width="956" height="447" rx="13" fill="none" stroke="#183320" stroke-opacity="0.55" stroke-width="1.2"/>
+
+  <!-- Monitor Bezel Silk-Screen Label & Power Indicator LED -->
+  <text xml:space="preserve" x="30" y="486" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="10.5" letter-spacing="1.2" fill="#67786c">CORV(4)&#160;HOST&#160;VERIFICATION&#160;CONSOLE&#160;&#160;•&#160;&#160;96/96&#160;REGRESSION&#160;TESTS</text>
+  <text x="924" y="486" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="9.5" letter-spacing="1.0" fill="#58665c">PWR</text>
+  <rect x="956" y="478" width="14" height="6" rx="2" fill="#3dff74" filter="url(#led-glow)"/>
+</svg>

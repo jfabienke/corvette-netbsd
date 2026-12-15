@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 687" width="100%" role="img" aria-label="NetBSD 11.99.11 PS2_CORVETTE green-on-black CRT boot and Stage 2 acceptance console output">
+  <defs>
+    <linearGradient id="bezel-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b201d"/>
+      <stop offset="50%" stop-color="#121614"/>
+      <stop offset="100%" stop-color="#0b0e0c"/>
+    </linearGradient>
+    <radialGradient id="crt-phosphor-bg" cx="50%" cy="46%" r="68%">
+      <stop offset="0%" stop-color="#07160b"/>
+      <stop offset="68%" stop-color="#040c06"/>
+      <stop offset="100%" stop-color="#020503"/>
+    </radialGradient>
+    <linearGradient id="crt-sheen" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#b8ffd0" stop-opacity="0.035"/>
+      <stop offset="38%" stop-color="#b8ffd0" stop-opacity="0.008"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.16"/>
+    </linearGradient>
+    <pattern id="crt-scanlines" width="8" height="3" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="8" height="2" fill="#2aff68" fill-opacity="0.012"/>
+      <rect x="0" y="2" width="8" height="1" fill="#000000" fill-opacity="0.30"/>
+    </pattern>
+    <filter id="phosphor-bloom" x="-4%" y="-18%" width="108%" height="136%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="1.25" result="halo"/>
+      <feComponentTransfer in="halo" result="soft-halo">
+        <feFuncA type="linear" slope="0.40"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode in="soft-halo"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="led-glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="tube-clip">
+      <rect x="22" y="20" width="956" height="637" rx="13"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer CRT Monitor Housing -->
+  <rect x="1.5" y="1.5" width="997" height="684" rx="18" fill="url(#bezel-grad)" stroke="#2c352f" stroke-width="1.5"/>
+
+  <!-- Recessed Inner Bezel Lip -->
+  <rect x="19" y="17" width="962" height="643" rx="15" fill="#060807" stroke="#222a24" stroke-width="1.2"/>
+
+  <!-- P39 Green Phosphor Glass Tube -->
+  <g clip-path="url(#tube-clip)">
+    <rect x="22" y="20" width="956" height="637" fill="url(#crt-phosphor-bg)"/>
+    <g xml:space="preserve" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="13" filter="url(#phosphor-bloom)">
+      <text xml:space="preserve" x="44" y="57"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000000]</tspan><tspan fill="#52ff7e" font-weight="700">&#160;NetBSD&#160;11.99.11&#160;(PS2_CORVETTE)&#160;#9:&#160;Tue&#160;Dec&#160;15&#160;12:34:14&#160;UTC&#160;2026</tspan></text>
+      <text xml:space="preserve" x="44" y="76"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000000]</tspan><tspan fill="#29d857">&#160;total&#160;memory&#160;=&#160;32380&#160;KB</tspan></text>
+      <text xml:space="preserve" x="44" y="95"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000000]</tspan><tspan fill="#29d857">&#160;avail&#160;memory&#160;=&#160;28552&#160;KB</tspan></text>
+      <text xml:space="preserve" x="44" y="114"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000030]</tspan><tspan fill="#52ff7e" font-weight="700">&#160;corv0&#160;at&#160;mca0&#160;slot&#160;3&#160;iobase&#160;0x3540&#160;irq&#160;14&#160;scsi-id&#160;7:&#160;IBM&#160;SCSI-2&#160;Fast/Wide&#160;(Corvette)</tspan></text>
+      <text xml:space="preserve" x="44" y="133"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000030]</tspan><tspan fill="#52ff7e">&#160;corv0:&#160;rev&#160;0x077,&#160;separate&#160;bus,&#160;int:wide&#160;ext:wide&#160;ext-5MB/s,&#160;pacing&#160;100%</tspan></text>
+      <text xml:space="preserve" x="44" y="152"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000030]</tspan><tspan fill="#52ff7e">&#160;corv0:&#160;VPD:&#160;VPD1&#160;IBM&#160;SCSI-2&#160;F/W&#160;CORVETTE&#160;REV77</tspan></text>
+      <text xml:space="preserve" x="44" y="171"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000030]</tspan><tspan fill="#52ff7e">&#160;corv0:&#160;GET_POS_INFO:&#160;id=0x8efc&#160;irq=14&#160;pos4b=0x08&#160;puns=30&#160;luns=32&#160;ldns=16&#160;cap=0x0001</tspan></text>
+      <text xml:space="preserve" x="44" y="190"><tspan fill="#52ff7e">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;conn=0x0077&#160;(32-bit)&#160;bus=2&#160;id=7/7</tspan></text>
+      <text xml:space="preserve" x="44" y="209"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000030]</tspan><tspan fill="#52ff7e">&#160;corv0:&#160;32-bit&#160;zero-copy&#160;DMA&#160;(17&#160;S/G&#160;segments)</tspan></text>
+      <text xml:space="preserve" x="44" y="228"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000030]</tspan><tspan fill="#52ff7e">&#160;scsibus0&#160;at&#160;corv0&#160;channel&#160;0:&#160;16&#160;targets,&#160;8&#160;luns&#160;per&#160;target</tspan></text>
+      <text xml:space="preserve" x="44" y="247"><tspan fill="#1fa845">[&#160;&#160;&#160;1.0000030]</tspan><tspan fill="#52ff7e">&#160;scsibus1&#160;at&#160;corv0&#160;channel&#160;1:&#160;16&#160;targets,&#160;8&#160;luns&#160;per&#160;target</tspan></text>
+      <text xml:space="preserve" x="44" y="266"><tspan fill="#1fa845">[&#160;&#160;&#160;3.0209311]</tspan><tspan fill="#29d857">&#160;sd0&#160;at&#160;scsibus0&#160;target&#160;0&#160;lun&#160;0:&#160;&lt;86Box,&#160;86B_HD01,&#160;3.50&gt;&#160;disk&#160;fixed</tspan></text>
+      <text xml:space="preserve" x="44" y="285"><tspan fill="#1fa845">[&#160;&#160;&#160;3.1115954]</tspan><tspan fill="#29d857">&#160;sd1&#160;at&#160;scsibus0&#160;target&#160;4&#160;lun&#160;0:&#160;&lt;86Box,&#160;86B_HD02,&#160;3.50&gt;&#160;disk&#160;fixed</tspan></text>
+      <text xml:space="preserve" x="44" y="304"><tspan fill="#1fa845">[&#160;&#160;&#160;3.2109549]</tspan><tspan fill="#29d857">&#160;sd2&#160;at&#160;scsibus0&#160;target&#160;11&#160;lun&#160;0:&#160;&lt;86Box,&#160;86B_HD03,&#160;3.50&gt;&#160;disk&#160;fixed</tspan></text>
+      <text xml:space="preserve" x="44" y="323"><tspan fill="#1fa845">[&#160;&#160;&#160;3.3416634]</tspan><tspan fill="#29d857">&#160;sd3&#160;at&#160;scsibus1&#160;target&#160;4&#160;lun&#160;0:&#160;&lt;86Box,&#160;86B_HD04,&#160;3.50&gt;&#160;disk&#160;fixed</tspan></text>
+      <text xml:space="preserve" x="44" y="342"><tspan fill="#1fa845">[&#160;&#160;&#160;3.5867609]</tspan><tspan fill="#52ff7e">&#160;root&#160;on&#160;sd0a&#160;dumps&#160;on&#160;sd0b</tspan></text>
+      <text xml:space="preserve" x="44" y="380"><tspan fill="#9effb3" font-weight="700">#&#160;</tspan><tspan fill="#9effb3">/usr/local/bin/corv_shortwrite&#160;/dev/rsd1d&#160;5&#160;&#160;(concurrent&#160;with&#160;dd&#160;on&#160;/dev/rsd2d&#160;&amp;&#160;/dev/rsd3d)</tspan></text>
+      <text xml:space="preserve" x="44" y="399"><tspan fill="#52ff7e">CORV_SHORTWRITE_OK&#160;dev=/dev/rsd1d&#160;lengths=1,2,3</tspan></text>
+      <text xml:space="preserve" x="44" y="418"><tspan fill="#9effb3" font-weight="700">[PASS]</tspan><tspan fill="#52ff7e">&#160;86box.log&#160;verified&#160;genuine&#160;serialized&#160;1-,&#160;2-,&#160;and&#160;3-byte&#160;SCSI&#160;DATA&#160;OUT&#160;(0&#160;traps)</tspan></text>
+      <text xml:space="preserve" x="44" y="437"><tspan fill="#29d857">hw.corv0.ldn_audit&#160;=&#160;0</tspan></text>
+      <text xml:space="preserve" x="44" y="475"><tspan fill="#9effb3" font-weight="700">#&#160;</tspan><tspan fill="#9effb3">(After&#160;full&#160;cold&#160;power-cycle)&#160;fsck_ffs&#160;-fn&#160;/dev/rsd1a&#160;&amp;&amp;&#160;fsck_ffs&#160;-fn&#160;/dev/rsd2a&#160;&amp;&amp;&#160;fsck_ffs&#160;-fn&#160;/dev/rsd3a</tspan></text>
+      <text xml:space="preserve" x="44" y="494"><tspan fill="#52ff7e">**&#160;/dev/rsd1a&#160;(NO&#160;WRITE)&#160;-&gt;&#160;File&#160;system&#160;is&#160;already&#160;clean</tspan></text>
+      <text xml:space="preserve" x="44" y="513"><tspan fill="#52ff7e">**&#160;/dev/rsd2a&#160;(NO&#160;WRITE)&#160;-&gt;&#160;File&#160;system&#160;is&#160;already&#160;clean</tspan></text>
+      <text xml:space="preserve" x="44" y="532"><tspan fill="#52ff7e">**&#160;/dev/rsd3a&#160;(NO&#160;WRITE)&#160;-&gt;&#160;File&#160;system&#160;is&#160;already&#160;clean</tspan></text>
+      <text xml:space="preserve" x="44" y="551"><tspan fill="#29d857">hw.corv0.ldn_audit&#160;=&#160;0</tspan></text>
+      <text xml:space="preserve" x="44" y="570"><tspan fill="#9effb3" font-weight="700">STAGE2_HARDENED_ACCEPTANCE_PASS</tspan></text>
+      <text xml:space="preserve" x="44" y="589"><tspan fill="#9effb3" font-weight="700">CORV_DMESG_CLEAN_OK</tspan></text>
+      <text xml:space="preserve" x="44" y="608"><tspan fill="#9effb3" font-weight="700">===&#160;STAGE&#160;2&#160;HARDENED&#160;ACCEPTANCE&#160;SUITE:&#160;ALL&#160;CHECKS&#160;PASSED&#160;===</tspan></text>
+      <text xml:space="preserve" x="44" y="627"><tspan fill="#9effb3" font-weight="700">#&#160;</tspan></text>
+      <rect x="60" y="616" width="8" height="14" rx="1" fill="#9effb3"><animate attributeName="opacity" values="0.95;0.95;0.10;0.10" keyTimes="0;0.52;0.58;1" dur="1.15s" repeatCount="indefinite"/></rect>
+    </g>
+    <!-- Horizontal Raster Scanlines & Subtle Glass Curvature Vignette -->
+    <rect x="22" y="20" width="956" height="637" fill="url(#crt-scanlines)"/>
+    <rect x="22" y="20" width="956" height="637" fill="url(#crt-sheen)"/>
+  </g>
+
+  <!-- Tube Glass Rim Shadow -->
+  <rect x="22" y="20" width="956" height="637" rx="13" fill="none" stroke="#183320" stroke-opacity="0.55" stroke-width="1.2"/>
+
+  <!-- Monitor Bezel Silk-Screen Label & Power Indicator LED -->
+  <text xml:space="preserve" x="30" y="676" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="10.5" letter-spacing="1.2" fill="#67786c">IBM&#160;PS/2&#160;MONOCHROME&#160;CONSOLE&#160;&#160;•&#160;&#160;NETBSD&#160;11.99.11&#160;(PS2_CORVETTE)</text>
+  <text x="924" y="676" font-family="ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'IBM Plex Mono', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', 'Courier New', monospace" font-size="9.5" letter-spacing="1.0" fill="#58665c">PWR</text>
+  <rect x="956" y="668" width="14" height="6" rx="2" fill="#3dff74" filter="url(#led-glow)"/>
+</svg>
