@@ -206,8 +206,20 @@ static struct {
 	uint32_t last_feat_ctrl_cir;
 	bool auto_soft_reset_ack;
 	bool auto_feat_ctrl_ack;
+	bool fail_assign_set_ef;
+	bool fail_feat_ctrl_ef;
+	bool auto_get_complete_ok;
+	int get_complete_count;
+	const uint8_t *hba_scb_raw;
+	uint8_t *hba_tsb_target;
+	const uint8_t *hba_tsb_resp;
+	size_t hba_tsb_resp_len;
 	char last_err_msg[256];
 	int err_msg_count;
+	char normal_msgs[1024];
+	int normal_msg_count;
+	char last_verbose_msg[256];
+	int verbose_msg_count;
 } g_hw;
 
 static bool g_panic_armed;
@@ -277,8 +289,26 @@ static bool callout_stop(callout_t *c) {
 }
 static void delay(int us) { (void)us; }
 static void aprint_normal(const char *fmt, ...) { (void)fmt; }
-static void aprint_normal_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
-static void aprint_verbose_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
+static void aprint_normal_dev(device_t d, const char *fmt, ...) {
+	va_list ap;
+	size_t used = strlen(g_hw.normal_msgs);
+	(void)d;
+	if (used + 1 < sizeof(g_hw.normal_msgs)) {
+		va_start(ap, fmt);
+		vsnprintf(g_hw.normal_msgs + used,
+		    sizeof(g_hw.normal_msgs) - used, fmt, ap);
+		va_end(ap);
+	}
+	g_hw.normal_msg_count++;
+}
+static void aprint_verbose_dev(device_t d, const char *fmt, ...) {
+	va_list ap;
+	(void)d;
+	va_start(ap, fmt);
+	vsnprintf(g_hw.last_verbose_msg, sizeof(g_hw.last_verbose_msg), fmt, ap);
+	va_end(ap);
+	g_hw.verbose_msg_count++;
+}
 static void aprint_error_dev(device_t d, const char *fmt, ...) {
 	va_list ap;
 	(void)d;
@@ -360,7 +390,9 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 						hw_push_isr(0xa0 | 0x0f);
 				} else {
 					g_hw.assign_set_count++;
-					if (g_hw.auto_imm_ack &&
+					if (g_hw.fail_assign_set_ef)
+						hw_push_isr(0xe0 | 0x0f);
+					else if (g_hw.auto_imm_ack &&
 					    !g_hw.suppress_set_ack)
 						hw_push_isr(0xa0 | 0x0f);
 				}
@@ -377,14 +409,35 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 			} else if (cmd == 0x040c) { /* FEATURE CONTROL */
 				g_hw.feat_ctrl_cmd_count++;
 				g_hw.last_feat_ctrl_cir = g_hw.cir;
-				if (g_hw.auto_feat_ctrl_ack)
+				if (g_hw.fail_feat_ctrl_ef)
+					hw_push_isr((uint8_t)(0xe0 | ldn));
+				else if (g_hw.auto_feat_ctrl_ack)
 					hw_push_isr((uint8_t)(0xa0 | ldn));
 			}
-		} else if (req == 0x30 && (val & 0x0f) == 0x0f && g_hw.auto_pos_scb_ok) {
-			if (g_hw.pos_target_buf != NULL && g_hw.pos_resp_data != NULL &&
-			    g_hw.pos_resp_len > 0)
-				memcpy(g_hw.pos_target_buf, g_hw.pos_resp_data, g_hw.pos_resp_len);
-			hw_push_isr(0x10 | 0x0f);
+		} else if (req == 0x30 && (val & 0x0f) == 0x0f) {
+			uint16_t hba_cmd = 0;
+			if (g_hw.hba_scb_raw != NULL) {
+				memcpy(&hba_cmd, g_hw.hba_scb_raw, sizeof(hba_cmd));
+				hba_cmd = le16toh(hba_cmd);
+			}
+			if (hba_cmd == 0x1c07 && g_hw.auto_get_complete_ok) {
+				g_hw.get_complete_count++;
+				if (g_hw.hba_tsb_target != NULL &&
+				    g_hw.hba_tsb_resp != NULL &&
+				    g_hw.hba_tsb_resp_len > 0)
+					memcpy(g_hw.hba_tsb_target,
+					    g_hw.hba_tsb_resp,
+					    g_hw.hba_tsb_resp_len);
+				hw_push_isr(0x10 | 0x0f);
+			} else if (g_hw.auto_pos_scb_ok) {
+				if (g_hw.pos_target_buf != NULL &&
+				    g_hw.pos_resp_data != NULL &&
+				    g_hw.pos_resp_len > 0)
+					memcpy(g_hw.pos_target_buf,
+					    g_hw.pos_resp_data,
+					    g_hw.pos_resp_len);
+				hw_push_isr(0x10 | 0x0f);
+			}
 		} else if (req == 0x40 && g_hw.auto_scb_ok_once) {
 			g_hw.auto_scb_ok_once = false;
 			hw_push_isr((uint8_t)(0x10 | (val & 0x0f)));
@@ -488,6 +541,8 @@ init_test_sc(struct corv_softc *sc, struct corv_dma_pool *pool,
 	sc->sc_separate_bus = true;
 	sc->sc_fw_timeout = CORV_FEAT_DEFAULT_TIMEOUT;
 	sc->sc_ext_rate = 3;
+	sc->sc_pacing = 100;
+	sc->sc_pos4b = 0xff;
 	sc->sc_adapter_id[0] = 7;
 	sc->sc_adapter_id[1] = 7;
 	sc->sc_ntargets = 16;
@@ -1377,6 +1432,214 @@ main(void)
 	    (CORV_IMM_FEATURE_CTRL | (45u << 16) | (0u << 29)));
 	printf("[PASS] T28 (Tier 1): corv_set_nosync_locked() issues FEATURE CONTROL (0x040C) with ext_rate 3 & 0\n");
 
-	printf("ALL 29 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T29 (Tier 2): All 9 sc_stats hardware health counters ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	g_hw.auto_soft_reset_ack = true;
+
+	/* 1. dma_retries: CORV_ISR_SCB_RETRY (0x50) */
+	xs.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	hw_push_isr(CORV_ISR_SCB_RETRY | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.error == XS_NOERROR && sc.sc_stats.dma_retries == 1);
+
+	/* 2. dma_errors: CORV_ISR_HW_FAIL (0x70), DMA_0 (0x20), DMA_2 (0x22) */
+	xs.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	hw_push_isr(CORV_ISR_HW_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_stats.dma_errors == 1);
+
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_cmd_error = CORV_CMD_ERR_DMA_0;
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_stats.dma_errors == 2);
+
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_cmd_error = CORV_CMD_ERR_DMA_2;
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_stats.dma_errors == 3);
+
+	/* 3. scsi_parity: dev_error == CORV_DEV_ERR_PARITY (0x02) */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_dev_error = CORV_DEV_ERR_PARITY;
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_stats.scsi_parity == 1);
+
+	/* 4. fw_timeouts: cmd_error == CORV_CMD_ERR_TIMEOUT (0x21) */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_cmd_error = CORV_CMD_ERR_TIMEOUT;
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(sc.sc_stats.fw_timeouts == 1);
+
+	/* 5. ldn_evictions: fill 15 LDNs then evict 2 idle LDNs */
+	mutex_enter(&sc.sc_lock);
+	for (int d = 0; d < 16; d++) {
+		int t = (d % 6);
+		int l = 1 + (d / 6);
+		int ldn = corv_alloc_ldn(&sc, 0, t, l);
+		assert(ldn >= 0 && ldn < CORV_LDN_MAX);
+		sc.sc_ldn[ldn].ldn_reserved = false;
+	}
+	mutex_exit(&sc.sc_lock);
+	/* LDN 0 was already mapped (target 4, lun 0), so 14 new fills + 2 evictions */
+	assert(sc.sc_stats.ldn_evictions == 2);
+
+	/* 6-8. aborts, dev_resets, soft_resets via async timeout escalation */
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	int active_ldn = -1;
+	for (int k = 0; k < CORV_LDN_MAX; k++) {
+		if (sc.sc_ldn[k].ldn_busy)
+			active_ldn = k;
+	}
+	assert(active_ldn >= 0);
+	corv_timeout(&sc.sc_ccbs[active_ldn]); /* ABORT */
+	assert(sc.sc_stats.aborts == 1 && sc.sc_stats.dev_resets == 0);
+	corv_timeout(&sc.sc_ccbs[active_ldn]); /* Device Reset */
+	assert(sc.sc_stats.dev_resets == 1 && sc.sc_stats.soft_resets == 0);
+	corv_timeout(&sc.sc_ccbs[active_ldn]); /* Soft Adapter Reset -> 0xAF */
+	assert(sc.sc_stats.soft_resets == 1 && sc.sc_stats.hw_resets == 0);
+
+	/* 9. hw_resets: soft reset fails -> escalates to corv_hw_reset_raw() */
+	g_hw.auto_soft_reset_ack = false;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	corv_timeout(&sc.sc_ccbs[0]); /* ABORT */
+	corv_timeout(&sc.sc_ccbs[0]); /* Device Reset */
+	corv_timeout(&sc.sc_ccbs[0]); /* Soft reset times out -> HW reset */
+	assert(sc.sc_stats.aborts == 2 && sc.sc_stats.dev_resets == 2 &&
+	    sc.sc_stats.soft_resets == 1 && sc.sc_stats.hw_resets == 1);
+	printf("[PASS] T29 (Tier 2): All 9 sc_stats hardware health counters verified\n");
+
+	/* ---- T30 (Tier 2): GET_POS_INFO rev, pacing, pos4b, VPD1 & 1-line banner ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_mca_id = CORV_MCA_ID_CORVETTE;
+	sc.sc_is_corvette = true;
+	sc.sc_debug = false; /* Banner & VPD MUST print even when sc_debug == false */
+	sc.sc_hba_busy = true;
+
+	uint8_t pos_raw[CORV_POS_INFO_LEN_FW];
+	memset(pos_raw, 0xff, sizeof(pos_raw));
+	struct corv_pos_info pi_vpd;
+	memset(&pi_vpd, 0, sizeof(pi_vpd));
+	pi_vpd.pos_id = htole16(CORV_MCA_ID_CORVETTE);
+	pi_vpd.pos_3a = 0xec;
+	pi_vpd.pos_2 = CORV_POS2_ENABLE;
+	pi_vpd.int_level = 14;
+	pi_vpd.pos_4a = 0x38;
+	pi_vpd.connector_size = htole16(0x0077);
+	pi_vpd.num_luns = 32;
+	pi_vpd.num_puns = 30;
+	pi_vpd.pacing_factor = 0x32; /* 50% */
+	pi_vpd.num_ldns = 16;
+	pi_vpd.pos_4b = CORV_POS4B_SEPARATE_BUS | CORV_POS7_FAST_EXT |
+	    CORV_POS7_WIDE_EXT_DIS | CORV_POS7_DISCON_DIS |
+	    CORV_POS4B_NOPARITY;
+	pi_vpd.num_bus = htole16(1);
+	memcpy(pos_raw, &pi_vpd, sizeof(pi_vpd));
+	/* Embed VPD1 with leading/interior/trailing non-printable/0x00/0xff runs */
+	static const uint8_t vpd_blob[] =
+	    "\x00\xff" "  VPD1" "\x00\x00" "IBM" "\xff\xff" "CORVETTE   REV77  " "\x00\xff";
+	memcpy(pos_raw + 0x20, vpd_blob, sizeof(vpd_blob) - 1);
+
+	g_hw.pos_target_buf = pool.pos_buf.raw;
+	g_hw.pos_resp_data = pos_raw;
+	g_hw.pos_resp_len = sizeof(pos_raw);
+	g_hw.auto_pos_scb_ok = true;
+
+	assert(corv_get_pos_info(&sc) == 0);
+	assert(sc.sc_fw_rev == 0x077);
+	assert(sc.sc_pacing == 50);
+	assert(sc.sc_pos4b == pi_vpd.pos_4b);
+	assert(strcmp(sc.sc_vpd, "VPD1 IBM CORVETTE REV77") == 0);
+	assert(strstr(g_hw.normal_msgs, "rev 0x077") != NULL);
+	assert(strstr(g_hw.normal_msgs, "separate bus") != NULL);
+	assert(strstr(g_hw.normal_msgs, "int:wide ext:narrow") != NULL);
+	assert(strstr(g_hw.normal_msgs, "ext-fast-10MB/s") != NULL);
+	assert(strstr(g_hw.normal_msgs, "nodiscon") != NULL);
+	assert(strstr(g_hw.normal_msgs, "noparity") != NULL);
+	assert(strstr(g_hw.normal_msgs, "pacing 50%") != NULL);
+	assert(strstr(g_hw.normal_msgs, "VPD: VPD1 IBM CORVETTE REV77") != NULL);
+
+	/* Out-of-range pacing -> 100%, Combined mode, and <4 printable VPD chars -> empty */
+	g_hw.normal_msgs[0] = '\0';
+	g_hw.normal_msg_count = 0;
+	memset(pos_raw + 0x20, 0xff, sizeof(pos_raw) - 0x20);
+	pos_raw[0x20] = 'A';
+	pos_raw[0x21] = 'B';
+	pos_raw[0x25] = 'C'; /* Only 3 printable chars -> must be ignored */
+	pi_vpd.pacing_factor = 0x05; /* Below 0x19 -> default 100% */
+	pi_vpd.pos_4b = 0x00; /* Combined, int:wide ext:wide ext-5MB/s */
+	memcpy(pos_raw, &pi_vpd, sizeof(pi_vpd));
+	assert(corv_get_pos_info(&sc) == 0);
+	assert(sc.sc_pacing == 100 && sc.sc_pos4b == 0x00 && sc.sc_vpd[0] == '\0');
+	assert(strstr(g_hw.normal_msgs, "combined bus") != NULL);
+	assert(strstr(g_hw.normal_msgs, "int:wide ext:wide ext-5MB/s") != NULL);
+	assert(strstr(g_hw.normal_msgs, "pacing 100%") != NULL);
+	assert(strstr(g_hw.normal_msgs, "VPD:") == NULL);
+	sc.sc_hba_busy = false;
+	printf("[PASS] T30 (Tier 2): GET_POS_INFO rev/pacing/pos4b/VPD1 decoding & attach banner verified\n");
+
+	/* ---- T31 (Tier 2): SCB 0x07 HBA TSB readback on 0xEF ASSIGN / FEATURE_CTRL under sc_debug ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_is_corvette = true;
+	sc.sc_hba_busy = true;
+	g_hw.fail_assign_set_ef = true;
+	g_hw.fail_feat_ctrl_ef = true;
+	g_hw.auto_get_complete_ok = true;
+	g_hw.hba_scb_raw = (const uint8_t *)&pool.scb[CORV_LDN_HBA];
+	g_hw.hba_tsb_target = (uint8_t *)&pool.tsb[CORV_LDN_HBA];
+
+	struct corv_tsb sim_hba_tsb;
+	memset(&sim_hba_tsb, 0, sizeof(sim_hba_tsb));
+	sim_hba_tsb.tsb_end_status = htole16(0x0010);
+	sim_hba_tsb.tsb_dev_error = 0x00;
+	sim_hba_tsb.tsb_cmd_error = 0x09;
+	sim_hba_tsb.tsb_reserved2 = htole16(0x8104);
+	g_hw.hba_tsb_resp = (const uint8_t *)&sim_hba_tsb;
+	g_hw.hba_tsb_resp_len = sizeof(sim_hba_tsb);
+
+	/* sc_debug == false: EIO returned, NO SCB 0x07 issued */
+	sc.sc_debug = false;
+	mutex_enter(&sc.sc_lock);
+	assert(corv_assign_ldn(&sc, 0, 0, 7, 0, CORV_ASSIGN_SET) == EIO);
+	mutex_exit(&sc.sc_lock);
+	assert(g_hw.get_complete_count == 0 && g_hw.verbose_msg_count == 0);
+
+	/* sc_debug == true: EIO preserved, SCB 0x07 issued & verbose log printed */
+	sc.sc_debug = true;
+	mutex_enter(&sc.sc_lock);
+	assert(corv_assign_ldn(&sc, 0, 0, 7, 0, CORV_ASSIGN_SET) == EIO);
+	mutex_exit(&sc.sc_lock);
+	assert(g_hw.get_complete_count == 1 && g_hw.verbose_msg_count == 1);
+	assert(le16toh(pool.scb[CORV_LDN_HBA].scb_cmd) == CORV_CMD_GET_COMPLETE);
+	assert(le16toh(pool.scb[CORV_LDN_HBA].scb_enable) == CORV_ENA_READ_CTRL);
+	assert(le32toh(pool.scb[CORV_LDN_HBA].scb_buf_len) == sizeof(struct corv_tsb));
+	assert(strstr(g_hw.last_verbose_msg, "cmd_err=0x09") != NULL);
+	assert(strstr(g_hw.last_verbose_msg, "dev_err=0x00") != NULL);
+	assert(strstr(g_hw.last_verbose_msg, "end=0x0010") != NULL);
+	assert(strstr(g_hw.last_verbose_msg, "trace=0x8104") != NULL);
+
+	/* FEATURE_CTRL rejection (0xEF) under sc_debug also triggers SCB 0x07 readback */
+	sim_hba_tsb.tsb_cmd_error = 0x01;
+	sim_hba_tsb.tsb_reserved2 = htole16(0x8106);
+	g_hw.last_verbose_msg[0] = '\0';
+	mutex_enter(&sc.sc_lock);
+	assert(corv_feature_control_locked(&sc, CORV_LDN_HBA, 45, 0) == EIO);
+	mutex_exit(&sc.sc_lock);
+	assert(g_hw.get_complete_count == 2 && g_hw.verbose_msg_count == 2);
+	assert(strstr(g_hw.last_verbose_msg, "cmd_err=0x01") != NULL);
+	assert(strstr(g_hw.last_verbose_msg, "trace=0x8106") != NULL);
+	sc.sc_hba_busy = false;
+	printf("[PASS] T31 (Tier 2): SCB 0x07 HBA TSB readback on 0xEF ASSIGN & FEATURE_CTRL under sc_debug\n");
+
+	printf("ALL 32 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

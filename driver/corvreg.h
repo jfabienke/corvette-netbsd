@@ -148,6 +148,7 @@
 #define CORV_POS4_ID_SHIFT	3
 #define CORV_POS4_MOVE_MODE	0x04	/* Bit 2 -> Move Mode enable */
 #define CORV_POS4B_SEPARATE_BUS	0x08	/* Extended POS4B bit 3: Separate/Wide */
+#define CORV_POS4B_NOPARITY	0x80	/* Extended POS4B bit 7: Parity disabled */
 #define CORV_POS5_STREAM_100NS	0x01	/* Bit 0 -> 100ns streaming data */
 #define CORV_POS7_TARGET_DIS	0x80	/* Bit 7 -> 1 = Target Mode disabled */
 #define CORV_POS7_DISCON_DIS	0x40	/* Bit 6 -> 1 = Disconnect disabled */

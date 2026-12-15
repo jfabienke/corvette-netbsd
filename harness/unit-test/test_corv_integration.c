@@ -39,6 +39,7 @@ extern int emu_abort_cmd_count(void);
 extern int emu_dev_reset_count(void);
 extern int emu_soft_reset_count(void);
 extern int emu_feature_ctrl_count(void);
+extern int emu_get_complete_count(void);
 extern void emu_set_separate_bus(int en);
 extern void emu_set_bus1_adapter_id(int id);
 extern uint8_t emu_disk11_last_lun(void);
@@ -244,9 +245,27 @@ static void delay(int us) {
 	if (g_step_timer_on_delay && emu_timer_pending())
 		emu_step_timer();
 }
+static char g_normal_msgs[1024];
+static char g_last_verbose_msg[256];
 static void aprint_normal(const char *fmt, ...) { (void)fmt; }
-static void aprint_normal_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
-static void aprint_verbose_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
+static void aprint_normal_dev(device_t d, const char *fmt, ...) {
+	va_list ap;
+	size_t used = strlen(g_normal_msgs);
+	(void)d;
+	if (used + 1 < sizeof(g_normal_msgs)) {
+		va_start(ap, fmt);
+		vsnprintf(g_normal_msgs + used,
+		    sizeof(g_normal_msgs) - used, fmt, ap);
+		va_end(ap);
+	}
+}
+static void aprint_verbose_dev(device_t d, const char *fmt, ...) {
+	va_list ap;
+	(void)d;
+	va_start(ap, fmt);
+	vsnprintf(g_last_verbose_msg, sizeof(g_last_verbose_msg), fmt, ap);
+	va_end(ap);
+}
 static void aprint_error_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
 static int scsiprint(void *a, const char *p) { (void)a; (void)p; return 0; }
 static void config_found(device_t d, void *a, int (*p)(void *, const char *), int f) {
@@ -1028,12 +1047,109 @@ main(void)
 	assert(emu_get_sync_negotiated(0, 4) == 1);
 	printf("[PASS] I16 (Tier 1): Live corv_set_nosync_locked() clears emulator sync_negotiated via 0x040C\n");
 
+	/* Cleanup instance from I15/I16 */
+	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
+	for (i = 0; i < CORV_LDN_MAX; i++)
+		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
+
+	/* ---- I17 (Tier 2): Live VPD1 attach parsing, sc_stats & SCB 0x07 readback on rejected ASSIGN ---- */
+	emu_init();
+	g_pool_ram_cursor = 0x1000;
+	g_normal_msgs[0] = '\0';
+	g_last_verbose_msg[0] = '\0';
+	memset(&sc, 0, sizeof(sc));
+	memset(&ma, 0, sizeof(ma));
+	g_dev_priv = &sc;
+	ma.ma_id = MCA_PRODUCT_IBM_SCSI2_FW;
+	ma.ma_slot = 2;
+	ma.ma_dmat = &g_default_dmat;
+	for (i = 2; i <= 5; i++)
+		ma.ma_pos[i] = emu_mca_read((uint16_t)i);
+	corv_mca_attach(NULL, (device_t)1, &ma);
+	assert(!sc.sc_offline && sc.sc_fw_rev == 0x077 && sc.sc_pacing == 100 &&
+	    sc.sc_pos4b == 0x08);
+	assert(strcmp(sc.sc_vpd, "VPD1 IBM SCSI-2 F/W CORVETTE REV77") == 0);
+	assert(strstr(g_normal_msgs, "rev 0x077") != NULL);
+	assert(strstr(g_normal_msgs, "separate bus") != NULL);
+	assert(strstr(g_normal_msgs, "int:wide ext:wide ext-5MB/s") != NULL);
+	assert(strstr(g_normal_msgs, "pacing 100%") != NULL);
+	assert(strstr(g_normal_msgs, "VPD: VPD1 IBM SCSI-2 F/W CORVETTE REV77") != NULL);
+
+	/* Live sc_stats.ldn_evictions across 17 allocations over 15 LDNs */
+	mutex_enter(&sc.sc_lock);
+	for (int d = 0; d < 17; d++) {
+		int t = (d % 6);
+		int l = 1 + (d / 6);
+		int ldn = corv_alloc_ldn(&sc, 0, t, l);
+		assert(ldn >= 0 && ldn < CORV_LDN_MAX);
+		sc.sc_ldn[ldn].ldn_reserved = false;
+	}
+	mutex_exit(&sc.sc_lock);
+	assert(sc.sc_stats.ldn_evictions == 2);
+
+	/* Live sc_stats.aborts, dev_resets, soft_resets via escalation on hung target 4 */
+	buf_a = emu_ram_base() + 0x1020800;
+	memset(&xs_low, 0, sizeof(xs_low));
+	xs_low.xs_periph = &p4;
+	xs_low.xs_control = XS_CTL_DATA_IN;
+	xs_low.cmdlen = 10;
+	xs_low.cmd[0] = 0x28;
+	xs_low.cmd[8] = 1;
+	xs_low.data = buf_a;
+	xs_low.datalen = 512;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	int hung_ldn = -1;
+	for (i = 0; i < CORV_LDN_MAX; i++) {
+		if (sc.sc_ldn[i].ldn_busy)
+			hung_ldn = i;
+	}
+	assert(hung_ldn >= 0 && sc.sc_stats.ldn_evictions == 3);
+	emu_set_ldn_hung(hung_ldn, 1);
+	emu_set_fault_ignore_abort(1);
+	emu_set_fault_ignore_dev_reset(1);
+	corv_timeout(&sc.sc_ccbs[hung_ldn]); /* ABORT */
+	corv_timeout(&sc.sc_ccbs[hung_ldn]); /* Device Reset */
+	corv_timeout(&sc.sc_ccbs[hung_ldn]); /* Soft Adapter Reset -> 0xAF */
+	assert(sc.sc_stats.aborts == 1 && sc.sc_stats.dev_resets == 1 &&
+	    sc.sc_stats.soft_resets == 1 && sc.sc_stats.hw_resets == 0);
+	assert(g_done_count == 1 && xs_low.error == XS_TIMEOUT);
+	emu_set_fault_ignore_abort(0);
+	emu_set_fault_ignore_dev_reset(0);
+
+	/* Live SCB 0x07 HBA TSB readback on rejected self-ID ASSIGN (target 7 -> 0xEF) */
+	emu_reset_cmd_counters();
+	sc.sc_debug = false;
+	mutex_enter(&sc.sc_lock);
+	sc.sc_hba_busy = true;
+	assert(corv_assign_ldn(&sc, 0, 0, sc.sc_adapter_id[0], 0,
+	    CORV_ASSIGN_SET) == EIO);
+	sc.sc_hba_busy = false;
+	mutex_exit(&sc.sc_lock);
+	assert(emu_get_complete_count() == 0);
+
+	sc.sc_debug = true;
+	g_last_verbose_msg[0] = '\0';
+	mutex_enter(&sc.sc_lock);
+	sc.sc_hba_busy = true;
+	assert(corv_assign_ldn(&sc, 0, 0, sc.sc_adapter_id[0], 0,
+	    CORV_ASSIGN_SET) == EIO);
+	sc.sc_hba_busy = false;
+	mutex_exit(&sc.sc_lock);
+	assert(emu_get_complete_count() == 1);
+	assert(sc.sc_pool->tsb[CORV_LDN_HBA].tsb_cmd_error == 0x09);
+	assert(le16toh(sc.sc_pool->tsb[CORV_LDN_HBA].tsb_reserved2) == 0x8104);
+	assert(strstr(g_last_verbose_msg, "cmd_err=0x09") != NULL);
+	assert(strstr(g_last_verbose_msg, "trace=0x8104") != NULL);
+	assert(emu_irq_asserted() == 0);
+	printf("[PASS] I17 (Tier 2): Live VPD1 attach banner, sc_stats (evict/abort/dev/soft-reset) & SCB 0x07 readback\n");
+
 	/* Cleanup allocated stub DMA maps */
 	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
 	for (i = 0; i < CORV_LDN_MAX; i++)
 		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
 	emu_close();
 
-	printf("ALL 16 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	printf("ALL 17 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
 	return 0;
 }

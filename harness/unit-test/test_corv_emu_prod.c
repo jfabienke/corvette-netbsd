@@ -789,7 +789,86 @@ main(void)
 	assert(c->ldn[0].timeout == 90 && c->global_timeout == 50);
 	printf("[PASS] E17 (Tier 1): CMD_FEATURE_CTRL (0x040C) sync clear, Separate 0xEF reject & Combined clamp\n");
 
+	/* ---- E18 (Tier 2): GET_POS_INFO VPD1 + SCB 0x07 HBA TSB readback on rejected ASSIGN/FEATURE_CTRL ---- */
+	corv_mca_write(7, 0x08, c); /* Restore Separate Mode */
+	memset(g_ram + 0x5000, 0xaa, 256);
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_GET_POS_INFO;
+	scb.enable = ENABLE_RD;
+	scb.buf_addr = 0x5000;
+	scb.buf_len = 256;
+	scb.tsb_addr = 0x2000;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	static const char expected_vpd[] = "VPD1 IBM SCSI-2 F/W CORVETTE REV77";
+	assert(memcmp(g_ram + 0x5020, expected_vpd, sizeof(expected_vpd) - 1) == 0);
+	for (size_t off = 0x20 + sizeof(expected_vpd) - 1; off < 256; off++)
+		assert(g_ram[0x5000 + off] == 0);
+
+	/* Rejected self-ID ASSIGN (target 7 -> 0xEF) populates hba_tsb with cmd_error=0x09 */
+	corv_io_writel(0, CMD_ASSIGN | (3u << 16) | (7u << 20), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	memset(g_ram + 0x6000, 0, sizeof(tsb));
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_GET_COMPLETE;
+	scb.enable = ENABLE_RD;
+	scb.buf_addr = 0x6000;
+	scb.buf_len = sizeof(corv_tsb_t);
+	scb.tsb_addr = 0x6000;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	memcpy(&tsb, g_ram + 0x6000, sizeof(tsb));
+	assert(tsb.cmd_error == 0x09 && tsb.end_status != 0 && tsb.reserved2 != 0);
+
+	/* Verify buf_addr == 0 falls back to tsb_addr and LDN 0xF ASSIGN records cmd_error=0x13 */
+	corv_io_writel(0, CMD_ASSIGN | (0xfu << 16) | (4u << 20), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_FAIL | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	memset(g_ram + 0x6100, 0, sizeof(tsb));
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_GET_COMPLETE;
+	scb.enable = ENABLE_RD;
+	scb.buf_addr = 0;
+	scb.tsb_addr = 0x6100;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	memcpy(&tsb, g_ram + 0x6100, sizeof(tsb));
+	assert(tsb.cmd_error == 0x13 && tsb.end_status != 0 && tsb.reserved2 != 0);
+
+	/* Verify rejected Separate Mode fast FEATURE_CTRL records cmd_error=0x01 */
+	corv_io_writel(0, CMD_FEATURE_CTRL | (45u << 16) | (0u << 29), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	memset(g_ram + 0x6200, 0, sizeof(tsb));
+	scb.buf_addr = 0x6200;
+	scb.buf_len = sizeof(corv_tsb_t);
+	scb.tsb_addr = 0x6200;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_SCB | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	memcpy(&tsb, g_ram + 0x6200, sizeof(tsb));
+	assert(tsb.cmd_error == 0x01 && tsb.end_status != 0 && tsb.reserved2 != 0);
+	printf("[PASS] E18 (Tier 2): GET_POS_INFO VPD1 & SCB 0x07 HBA TSB readback (0x09/0x13/0x01) verified\n");
+
 	corv_close(c);
-	printf("ALL 17 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
+	printf("ALL 18 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
 	return 0;
 }

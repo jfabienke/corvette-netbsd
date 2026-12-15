@@ -218,6 +218,7 @@ static int g_abort_cmd_count;
 static int g_dev_reset_count;
 static int g_soft_reset_count;
 static int g_feature_ctrl_count;
+static int g_get_complete_count;
 
 uint8_t *emu_ram_base(void) { return g_sim_ram; }
 size_t emu_ram_size(void) { return SIM_RAM_SIZE; }
@@ -290,6 +291,13 @@ void emu_io_write1(uint16_t reg, uint8_t val) {
 				g_dev_reset_count++;
 		} else if (cmd == CMD_FEATURE_CTRL)
 			g_feature_ctrl_count++;
+	} else if ((reg & 7) == 4 && (val & 0xf0) == ATTN_SCB &&
+	    (val & 0x0f) == CORV_LDN_HBA &&
+	    (uint64_t)g_corv->cir + 2 <= SIM_RAM_SIZE) {
+		uint16_t scb_cmd;
+		memcpy(&scb_cmd, g_sim_ram + g_corv->cir, sizeof(scb_cmd));
+		if (scb_cmd == CMD_GET_COMPLETE)
+			g_get_complete_count++;
 	}
 	corv_io_writeb(reg, val, g_corv);
 }
@@ -324,12 +332,14 @@ void emu_reset_cmd_counters(void) {
 	g_dev_reset_count = 0;
 	g_soft_reset_count = 0;
 	g_feature_ctrl_count = 0;
+	g_get_complete_count = 0;
 }
 int emu_hw_reset_count(void) { return g_hw_reset_count; }
 int emu_abort_cmd_count(void) { return g_abort_cmd_count; }
 int emu_dev_reset_count(void) { return g_dev_reset_count; }
 int emu_soft_reset_count(void) { return g_soft_reset_count; }
 int emu_feature_ctrl_count(void) { return g_feature_ctrl_count; }
+int emu_get_complete_count(void) { return g_get_complete_count; }
 void emu_set_separate_bus(int en) {
 	corv_mca_write(7, en ? 0x08 : 0x00, g_corv);
 }

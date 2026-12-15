@@ -54,6 +54,7 @@
 #define CMD_FEATURE_CTRL        0x040c
 #define CMD_ASSIGN              0x040e
 #define CMD_ABORT               0x040f
+#define CMD_GET_COMPLETE        0x1c07
 #define CMD_GET_POS_INFO        0x1c0a
 #define CMD_SEND_OTHER_SCSI     0x241f
 #define CMD_FLAG_NO_SYNC        0x0040
@@ -181,6 +182,7 @@ typedef struct {
     uint8_t    ext_sync_rate;
     uint8_t    sync_negotiated[2][16];
     uint8_t    last_cmd_error;
+    corv_tsb_t hba_tsb;
 
     /* Fault-injection toggles */
     int      fault_erratum_trap;
@@ -198,6 +200,17 @@ corv_irq_queue_clear(corvette_t *c)
     c->irq_q_head = 0;
     c->irq_q_tail = 0;
     c->irq_q_count = 0;
+}
+
+static void
+corv_set_hba_tsb_error(corvette_t *c, uint8_t cmd_error, uint16_t trace)
+{
+    memset(&c->hba_tsb, 0, sizeof(c->hba_tsb));
+    c->hba_tsb.end_status = 0x0010;
+    c->hba_tsb.status_len = 0x000e;
+    c->hba_tsb.cmd_error  = cmd_error;
+    c->hba_tsb.reserved2  = trace;
+    c->last_cmd_error     = cmd_error;
 }
 
 static void
@@ -297,6 +310,10 @@ corv_exec_get_pos_info(corvette_t *c, const corv_scb_t *scb)
     pi.num_bus        = 0x0001; /* Move Mode capability word (NOT bus count) */
 
     memcpy(resp, &pi, sizeof(pi));
+    if (scb->buf_len > 0x20) {
+        static const char vpd1[] = "VPD1 IBM SCSI-2 F/W CORVETTE REV77";
+        memcpy(resp + 0x20, vpd1, sizeof(vpd1) - 1);
+    }
     dma_bm_write(scb->buf_addr, resp, scb->buf_len, 4);
     corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_SCB_COMPLETE);
 }
@@ -536,6 +553,18 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
         return;
     }
 
+    if (ldn == CORV_LDN_HBA &&
+        (scb.command == CMD_GET_COMPLETE || (scb.command & 0x003fu) == 0x07u)) {
+        uint32_t dst = scb.buf_addr ? scb.buf_addr : scb.tsb_addr;
+        uint32_t len = (scb.buf_addr && scb.buf_len > 0 &&
+                        scb.buf_len < (uint32_t)sizeof(c->hba_tsb)) ?
+                       scb.buf_len : (uint32_t)sizeof(c->hba_tsb);
+        if (dst)
+            dma_bm_write(dst, (const uint8_t *)&c->hba_tsb, len, 4);
+        corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_SCB_COMPLETE);
+        return;
+    }
+
     if (ldn >= CORV_LDN_MAX || !c->ldn[ldn].mapped) {
         tsb.cmd_error = 0x10; /* selection timeout */
         if (scb.tsb_addr)
@@ -699,6 +728,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                             }
                         }
                         if (any_active) {
+                            corv_set_hba_tsb_error(c, 0x08, 0x8101);
                             corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_FAIL);
                         } else {
                             for (int i = 0; i < CORV_LDN_MAX; i++) {
@@ -709,6 +739,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                             }
                             memset(c->sync_negotiated, 0,
                                    sizeof(c->sync_negotiated));
+                            memset(&c->hba_tsb, 0, sizeof(c->hba_tsb));
                             corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_IMM_COMPLETE);
                         }
                     } else {
@@ -719,12 +750,18 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                         int a_lun = (c->cir >> 24) & 0x07;
                         int own_id = c->separate_bus ? c->adapter_id[a_bus] : c->adapter_id[0];
 
-                        if (a_ldn >= CORV_LDN_MAX || c->ldn[a_ldn].active ||
-                            (c->cir & 0x60000000u) != 0) {
-                            /* Invalid LDN (0xF), active LDN, or reserved bits 30:29 -> 0xCF */
+                        if (a_ldn >= CORV_LDN_MAX) {
+                            /* Invalid LDN (0xF) -> 0xCF, cmd_error=0x13 */
+                            corv_set_hba_tsb_error(c, 0x13, 0x8102);
+                            corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_FAIL);
+                        } else if (c->ldn[a_ldn].active ||
+                                   (c->cir & 0x60000000u) != 0) {
+                            /* Active LDN or reserved bits 30:29 -> 0xCF, cmd_error=0x08 */
+                            corv_set_hba_tsb_error(c, 0x08, 0x8103);
                             corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_FAIL);
                         } else if (a_pun == own_id) {
-                            /* Own adapter ID on selected bus -> 0xEF */
+                            /* Own adapter ID on selected bus -> 0xEF, cmd_error=0x09 */
+                            corv_set_hba_tsb_error(c, 0x09, 0x8104);
                             corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_ERR);
                         } else {
                             int dup = 0;
@@ -738,7 +775,8 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                                 }
                             }
                             if (dup) {
-                                /* Duplicate (bus, pun, lun) mapping -> 0xEF */
+                                /* Duplicate (bus, pun, lun) mapping -> 0xEF, cmd_error=0x09 */
+                                corv_set_hba_tsb_error(c, 0x09, 0x8105);
                                 corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_CMD_ERR);
                             } else {
                                 /* Directly overwrite idle LDN -> 0xAF */
@@ -749,6 +787,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                                 if (a_bus >= 0 && a_bus < 2 &&
                                     a_pun >= 0 && a_pun < 16)
                                     c->sync_negotiated[a_bus][a_pun] = 0;
+                                memset(&c->hba_tsb, 0, sizeof(c->hba_tsb));
                                 corv_raise_irq(c, CORV_LDN_HBA, IRQ_TYPE_IMM_COMPLETE);
                             }
                         }
@@ -838,6 +877,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                         if (ext_rate < 3 && !(pos4b & 0x04u)) {
                             if (pos4b & 0x08u) {
                                 /* Separate Mode: reject fast external rate */
+                                corv_set_hba_tsb_error(c, 0x01, 0x8106);
                                 corv_raise_irq(c, CORV_LDN_HBA,
                                                IRQ_TYPE_CMD_ERR);
                             } else {
@@ -849,6 +889,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                                 memset(c->sync_negotiated, 0,
                                        sizeof(c->sync_negotiated));
                                 c->ext_sync_rate = ext_rate;
+                                memset(&c->hba_tsb, 0, sizeof(c->hba_tsb));
                                 corv_raise_irq(c, CORV_LDN_HBA,
                                                IRQ_TYPE_IMM_COMPLETE);
                             }
@@ -859,6 +900,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                             memset(c->sync_negotiated, 0,
                                    sizeof(c->sync_negotiated));
                             c->ext_sync_rate = ext_rate;
+                            memset(&c->hba_tsb, 0, sizeof(c->hba_tsb));
                             corv_raise_irq(c, CORV_LDN_HBA,
                                            IRQ_TYPE_IMM_COMPLETE);
                         }
@@ -890,6 +932,7 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
                 c->global_timeout = 45;
                 c->ext_sync_rate = (c->pos_regs[7] & 0x04) ? 0 : 3;
                 c->last_cmd_error = 0;
+                memset(&c->hba_tsb, 0, sizeof(c->hba_tsb));
                 for (int i = 0; i < CORV_LDN_MAX; i++)
                     c->ldn[i].timeout = 45;
                 corv_irq_queue_clear(c);
@@ -1044,6 +1087,7 @@ corv_reset(void *priv)
     c->global_timeout = 45;
     c->ext_sync_rate = (c->pos_regs[7] & 0x04) ? 0 : 3;
     c->last_cmd_error = 0;
+    memset(&c->hba_tsb, 0, sizeof(c->hba_tsb));
     corv_irq_queue_clear(c);
     memset(c->ldn, 0, sizeof(c->ldn));
     memset(c->sync_negotiated, 0, sizeof(c->sync_negotiated));

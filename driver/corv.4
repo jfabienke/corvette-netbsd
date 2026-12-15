@@ -57,10 +57,20 @@ to hardware reset
 .Pq Li BCR No bit 7
 and MCA POS2 slot isolation.
 .It
+Attach-time hardware configuration banner reporting microcode revision,
+dual-bus mode
+.Pq separate or combined ,
+internal/external Wide and external Fast SCSI-2 speed settings, DMA pacing
+percentage, and the decoded flash VPD1 identification string.
+.It
 Unconditional console reporting of physical SCSI bus and host-bus faults
 (Bus 0/1 termination power, differential sense, SCSI parity, unexpected bus
 free, MCA host-bus DMA errors, and adapter command watchdog timeouts) along
 with the Rev 0x77 firmware trace word and flash error-log indicator.
+.It
+Hardware health event counters exposed via
+.Xr evcnt 9
+.Pq viewable with Dq Li "vmstat -e" .
 .It
 Clean
 .Xr pmf 9
@@ -98,6 +108,17 @@ Toggle verbose POS/TSB diagnostic logging at runtime (defaults to
 .Li 1
 when compiled with
 .Cd options SCSIDEBUG ) .
+When enabled, explicit adapter rejections
+.Pq Li 0xCF No or Li 0xEF
+of Immediate Commands
+.Pq Dv ASSIGN , Dv FEATURE CONTROL
+also issue Standard SCB
+.Li 0x07
+.Pq Dv GET COMPLETE STATUS , Li 0x1C07
+on LDN
+.Li 0xF
+to read back and log the adapter TSB
+.Pq Va end , Va dev_err , Va cmd_err , No and Va trace .
 .It Va hw.corvN.nosync
 Toggle forced asynchronous SCSI transfers at runtime.
 On Corvette adapters, updating this variable immediately issues
@@ -110,14 +131,52 @@ targets renegotiate cleanly on subsequent commands.
 .It Va hw.corvN.nodisconnect
 Toggle disabled SCSI disconnect/reconnect at runtime.
 .El
+.Sh EVENT COUNTERS
+Each attached instance registers nine miscellaneous
+.Xr evcnt 9
+counters under its device name
+.Pq viewable via Dq Li "vmstat -e" :
+.Bl -tag -width "ldn_evictions" -compact
+.It Va dma_retries
+SCBs completed after firmware retries
+.Pq Dv CORV_ISR_SCB_RETRY , Li 0x50 .
+.It Va dma_errors
+MCA host-bus DMA or adapter hardware failures
+.Pq Dv CORV_ISR_HW_FAIL Li 0x70 No or Va cmd_error Li 0x20 / 0x22 .
+.It Va scsi_parity
+SCSI bus parity errors
+.Pq Va dev_error Li 0x02 .
+.It Va fw_timeouts
+Adapter firmware command watchdog timeouts
+.Pq Va cmd_error Li 0x21 .
+.It Va aborts
+.Dv IM_ABORT_IMM_CMD
+.Pq Li 0x040F
+aborts issued (async or polled).
+.It Va dev_resets
+Single-LDN Device Resets
+.Pq Li 0x0400 No on target LDN
+issued (async or polled).
+.It Va soft_resets
+Successful Corvette Soft Adapter Resets
+.Pq Li 0x0400 No on LDN Li 0xF , Li 0xAF .
+.It Va hw_resets
+Runtime hardware resets
+.Pq Li BCR No bit 7
+invoked during error escalation.
+.It Va ldn_evictions
+Previously mapped idle LDNs evicted or overwritten by LRU allocation.
+.El
 .Sh SEE ALSO
 .Xr aha 4 ,
 .Xr esp 4 ,
+.Xr evcnt 9 ,
 .Xr intro 4 ,
 .Xr mca 4 ,
 .Xr scsi 4 ,
 .Xr sysctl 8 ,
-.Xr userconf 4
+.Xr userconf 4 ,
+.Xr vmstat 1
 .Sh HISTORY
 The
 .Nm
