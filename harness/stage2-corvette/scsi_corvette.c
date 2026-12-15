@@ -125,6 +125,8 @@ typedef struct {
 } corv_pos_info_t;
 #pragma pack(pop)
 
+#define CORV_IRQ_QUEUE_SIZE 64
+
 typedef struct {
     int        bus;
     int        target;
@@ -135,7 +137,6 @@ typedef struct {
     int        pending_lun;
     uint32_t   pending_scb_addr;
     corv_scb_t pending_scb;
-    uint8_t    irq_req;
 } corv_ldn_state_t;
 
 typedef struct {
@@ -152,6 +153,11 @@ typedef struct {
     uint8_t    irq_state;
     uint32_t   cir;
 
+    uint8_t    irq_queue[CORV_IRQ_QUEUE_SIZE];
+    int        irq_q_head;
+    int        irq_q_tail;
+    int        irq_q_count;
+
     corv_ldn_state_t ldn[CORV_LDN_MAX + 1];
     int              active_count;
     int              next_ldn;
@@ -164,6 +170,14 @@ typedef struct {
 } corvette_t;
 
 static void
+corv_irq_queue_clear(corvette_t *c)
+{
+    c->irq_q_head = 0;
+    c->irq_q_tail = 0;
+    c->irq_q_count = 0;
+}
+
+static void
 corv_rethink_irqs(corvette_t *c)
 {
     if (!(c->pos_regs[2] & 0x01))
@@ -172,15 +186,13 @@ corv_rethink_irqs(corvette_t *c)
     if (c->status & STATUS_IRQ)
         return;
 
-    for (int i = 0; i <= CORV_LDN_MAX; i++) {
-        if (c->ldn[i].irq_req != IRQ_TYPE_NONE) {
-            c->irq_status = (uint8_t)(c->ldn[i].irq_req | (i & 0x0f));
-            c->ldn[i].irq_req = IRQ_TYPE_NONE;
-            c->status |= STATUS_IRQ;
-            if (c->basic_ctrl & CTRL_IRQ_ENA)
-                picintlevel(1 << c->irq, &c->irq_state);
-            return;
-        }
+    if (c->irq_q_count > 0) {
+        c->irq_status = c->irq_queue[c->irq_q_head];
+        c->irq_q_head = (c->irq_q_head + 1) % CORV_IRQ_QUEUE_SIZE;
+        c->irq_q_count--;
+        c->status |= STATUS_IRQ;
+        if (c->basic_ctrl & CTRL_IRQ_ENA)
+            picintlevel(1 << c->irq, &c->irq_state);
     }
 }
 
@@ -189,7 +201,21 @@ corv_raise_irq(corvette_t *c, int ldn, uint8_t event)
 {
     if (!(c->pos_regs[2] & 0x01))
         return;
-    c->ldn[ldn & 0x0f].irq_req = event;
+
+    uint8_t entry = (uint8_t)((event & 0xf0) | (ldn & 0x0f));
+    if (!(c->status & STATUS_IRQ) && c->irq_q_count == 0) {
+        c->irq_status = entry;
+        c->status |= STATUS_IRQ;
+        if (c->basic_ctrl & CTRL_IRQ_ENA)
+            picintlevel(1 << c->irq, &c->irq_state);
+        return;
+    }
+
+    if (c->irq_q_count < CORV_IRQ_QUEUE_SIZE) {
+        c->irq_queue[c->irq_q_tail] = entry;
+        c->irq_q_tail = (c->irq_q_tail + 1) % CORV_IRQ_QUEUE_SIZE;
+        c->irq_q_count++;
+    }
     corv_rethink_irqs(c);
 }
 
@@ -451,6 +477,9 @@ corv_submit_scb(corvette_t *c, int ldn, uint32_t scb_addr)
             dma_bm_write(scb.tsb_addr, (uint8_t *)&tsb, sizeof(tsb), 4);
         corv_raise_irq(c, ldn, IRQ_TYPE_HW_FAILURE);
         return;
+    } else if (is_write && write_len > 0 && write_len < 4) {
+        pclog("CORVETTE SHORT-WRITE SERIALIZED: %u-byte DATA OUT on LDN %d (active=%d)\n",
+              write_len, ldn, c->active_count);
     }
 
     /* Queue SCB asynchronously so concurrent in-flight SCBs & ABORT work */
@@ -546,15 +575,15 @@ corv_io_writeb(uint16_t port, uint8_t val, void *priv)
             if (val & CTRL_RESET) {
                 timer_disable(&c->callback_timer);
                 c->active_count = 0;
-                for (int i = 0; i <= CORV_LDN_MAX; i++) {
+                for (int i = 0; i <= CORV_LDN_MAX; i++)
                     c->ldn[i].active = 0;
-                    c->ldn[i].irq_req = IRQ_TYPE_NONE;
-                }
+                corv_irq_queue_clear(c);
                 c->status = STATUS_BUSY;
                 c->irq_status = 0;
                 picintclevel(1 << c->irq, &c->irq_state);
             } else if (prev & CTRL_RESET) {
                 memset(c->ldn, 0, sizeof(c->ldn));
+                corv_irq_queue_clear(c);
                 for (int i = 0; i < 7; i++) {
                     c->ldn[i].target = i;
                     c->ldn[i].lun    = 0;
@@ -670,10 +699,9 @@ corv_mca_write(const uint16_t port, const uint8_t val, void *priv)
          */
         timer_disable(&c->callback_timer);
         c->active_count = 0;
-        for (int i = 0; i <= CORV_LDN_MAX; i++) {
+        for (int i = 0; i <= CORV_LDN_MAX; i++)
             c->ldn[i].active = 0;
-            c->ldn[i].irq_req = IRQ_TYPE_NONE;
-        }
+        corv_irq_queue_clear(c);
         c->status &= ~STATUS_IRQ;
         c->irq_status = 0;
         picintclevel(1 << c->irq, &c->irq_state);
@@ -699,6 +727,7 @@ corv_reset(void *priv)
     c->basic_ctrl = 0;
     c->active_count = 0;
     c->next_ldn = 0;
+    corv_irq_queue_clear(c);
     memset(c->ldn, 0, sizeof(c->ldn));
 }
 

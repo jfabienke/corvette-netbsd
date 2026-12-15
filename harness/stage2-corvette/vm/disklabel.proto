@@ -1,0 +1,23 @@
+type: ESDI
+disk: stage2boot
+label:
+flags:
+bytes/sector: 512
+sectors/track: 32
+tracks/cylinder: 16
+sectors/cylinder: 512
+cylinders: 512
+total sectors: 262144
+rpm: 3600
+interleave: 1
+trackskew: 0
+cylinderskew: 0
+headswitch: 0
+track-to-track seek: 0
+drivedata: 0
+
+4 partitions:
+#        size    offset     fstype [fsize bsize cpg/sgs]
+ a:    262080        64     4.2BSD   2048 16384     0
+ c:    262080        64     unused      0     0
+ d:    262144         0     unused      0     0

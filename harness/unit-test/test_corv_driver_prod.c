@@ -180,6 +180,10 @@ static struct {
 	void (*on_scsipi_done)(struct scsipi_xfer *);
 	int assign_remove_count;
 	int assign_set_count;
+	uint8_t *pos_target_buf;
+	const uint8_t *pos_resp_data;
+	size_t pos_resp_len;
+	bool auto_pos_scb_ok;
 } g_hw;
 
 static bool g_panic_armed;
@@ -317,6 +321,11 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 						hw_push_isr(0xa0 | 0x0f);
 				}
 			}
+		} else if (req == 0x30 && (val & 0x0f) == 0x0f && g_hw.auto_pos_scb_ok) {
+			if (g_hw.pos_target_buf != NULL && g_hw.pos_resp_data != NULL &&
+			    g_hw.pos_resp_len > 0)
+				memcpy(g_hw.pos_target_buf, g_hw.pos_resp_data, g_hw.pos_resp_len);
+			hw_push_isr(0x10 | 0x0f);
 		} else if (req == 0x40 && g_hw.auto_scb_ok_once) {
 			g_hw.auto_scb_ok_once = false;
 			hw_push_isr((uint8_t)(0x10 | (val & 0x0f)));
@@ -819,6 +828,52 @@ main(void)
 	assert(sc.sc_reset_gen == 1 && !sc.sc_ldn[0].ldn_abort_ack_pending);
 	printf("[PASS] T17: Draining timeout callout with missing ACK arms bounded timer and escalates\n");
 
-	printf("ALL 18 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T18 (R14): Incomplete or invalid GET_POS_INFO must NOT enable 32-bit DMA ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_mca_id = CORV_MCA_ID_CORVETTE;
+	sc.sc_is_corvette = true;
+	sc.sc_hba_busy = true;
+	g_hw.pos_target_buf = pool.pos_buf.raw;
+	g_hw.auto_pos_scb_ok = true;
+
+	/* Case A: 6-byte truncated response ending before connector_size */
+	struct corv_pos_info pi_sim;
+	memset(&pi_sim, 0, sizeof(pi_sim));
+	pi_sim.pos_id = htole16(CORV_MCA_ID_CORVETTE);
+	pi_sim.pos_2 = CORV_POS2_ENABLE;
+	pi_sim.int_level = 14;
+	pi_sim.connector_size = htole16(0x0000);
+	pi_sim.num_luns = 8;
+	pi_sim.num_puns = 16;
+	pi_sim.num_ldns = 15;
+	pi_sim.pos_4b = CORV_POS4B_SEPARATE_BUS;
+	pi_sim.num_bus = htole16(1);
+
+	g_hw.pos_resp_data = (const uint8_t *)&pi_sim;
+	g_hw.pos_resp_len = 6; /* Ends before connector_size! */
+	sc.sc_is_32bit_slot = true; /* Must be reset to false */
+	assert(corv_get_pos_info(&sc) == EIO);
+	assert(!sc.sc_is_32bit_slot);
+
+	/* Case B: Wrong adapter ID */
+	pi_sim.pos_id = htole16(0x0000);
+	g_hw.pos_resp_len = sizeof(pi_sim);
+	assert(corv_get_pos_info(&sc) == EIO);
+	assert(!sc.sc_is_32bit_slot);
+
+	/* Case C: Valid 16-bit MCA connector (0x1000) */
+	pi_sim.pos_id = htole16(CORV_MCA_ID_CORVETTE);
+	pi_sim.connector_size = htole16(0x1000);
+	assert(corv_get_pos_info(&sc) == 0);
+	assert(!sc.sc_is_32bit_slot);
+
+	/* Case D: Complete valid 32-bit Corvette response */
+	pi_sim.connector_size = htole16(0x0000);
+	assert(corv_get_pos_info(&sc) == 0);
+	assert(sc.sc_is_32bit_slot);
+	printf("[PASS] T18 (R14): Truncated/invalid GET_POS_INFO retains 24-bit DMA; complete 32-bit enables it\n");
+
+	printf("ALL 19 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

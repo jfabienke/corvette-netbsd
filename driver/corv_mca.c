@@ -466,11 +466,20 @@ corv_get_pos_info(struct corv_softc *sc)
 	struct corv_pos_info *pi = &sc->sc_pool->pos_buf.info;
 	uint32_t buflen = sc->sc_is_corvette ?
 	    CORV_POS_INFO_LEN_FW : CORV_POS_INFO_LEN_STD;
+	uint16_t pos_id, conn;
+	bool header_ok;
 	int err = EIO, retr;
+
+	sc->sc_is_32bit_slot = false;
 
 	for (retr = 0; retr < 3; retr++) {
 		memset(scb, 0, sizeof(*scb));
-		memset(&sc->sc_pool->pos_buf, 0, sizeof(sc->sc_pool->pos_buf));
+		/*
+		 * Prefill with 0xFF invalid sentinel so a truncated response
+		 * (with CORV_ENA_SUPPRESS_SHORT set) can never leave
+		 * connector_size == 0x0000 and falsely enable 32-bit DMA.
+		 */
+		memset(&sc->sc_pool->pos_buf, 0xff, sizeof(sc->sc_pool->pos_buf));
 
 		scb->scb_cmd = htole16(CORV_CMD_GET_POS_INFO);
 		scb->scb_enable = htole16(CORV_ENA_READ_CTRL |
@@ -510,7 +519,32 @@ corv_get_pos_info(struct corv_softc *sc)
 	bus_dmamap_sync(sc->sc_dmat, sc->sc_pool_map, 0, sizeof(*sc->sc_pool),
 	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 
-	sc->sc_is_32bit_slot = ((le16toh(pi->connector_size) & 0xf000) == 0);
+	pos_id = le16toh(pi->pos_id);
+	conn = le16toh(pi->connector_size);
+
+	if (pos_id != sc->sc_mca_id) {
+		aprint_error_dev(sc->sc_dev,
+		    "GET_POS_INFO returned unexpected adapter id 0x%04x "
+		    "(expected 0x%04x); retaining conservative 24-bit DMA\n",
+		    pos_id, sc->sc_mca_id);
+		return EIO;
+	}
+
+	header_ok = (pi->pos_2 != 0xff && (pi->pos_2 & CORV_POS2_ENABLE) != 0 &&
+	    conn != 0xffff &&
+	    pi->num_luns > 0 && pi->num_luns <= 8 &&
+	    pi->num_puns >= 8 && pi->num_puns <= 16 &&
+	    pi->num_ldns > 0 && pi->num_ldns <= CORV_LDN_MAX);
+
+	if (header_ok && (conn & 0xf000) == 0) {
+		sc->sc_is_32bit_slot = true;
+	} else if (!header_ok) {
+		aprint_error_dev(sc->sc_dev,
+		    "GET_POS_INFO incomplete (pos2=0x%02x conn=0x%04x luns=%u "
+		    "puns=%u ldns=%u); retaining conservative 24-bit DMA\n",
+		    pi->pos_2, conn, pi->num_luns, pi->num_puns, pi->num_ldns);
+		return EIO;
+	}
 
 	if (pi->int_level == 11 || pi->int_level == 14)
 		sc->sc_irq = pi->int_level;
@@ -521,9 +555,10 @@ corv_get_pos_info(struct corv_softc *sc)
 		 * verified on real dual-bus hardware so channel 1 can never
 		 * alias targets on channel 0.
 		 */
-		if (pi->pos_4b & CORV_POS4B_SEPARATE_BUS) {
+		if (pi->pos_4b != 0xff && (pi->pos_4b & CORV_POS4B_SEPARATE_BUS)) {
 			sc->sc_ntargets = 16;
-			if (le16toh(pi->num_bus) > 1)
+			if (le16toh(pi->num_bus) != 0xffff &&
+			    le16toh(pi->num_bus) > 1)
 				aprint_normal_dev(sc->sc_dev,
 				    "separate bus mode detected; exposing "
 				    "channel 0 only until channel-1 routing "
@@ -538,7 +573,7 @@ corv_get_pos_info(struct corv_softc *sc)
 	aprint_normal_dev(sc->sc_dev,
 	    "GET_POS_INFO: id=0x%04x irq=%u pos4b=0x%02x puns=%u luns=%u "
 	    "ldns=%u buses=%u conn=%u-bit\n",
-	    le16toh(pi->pos_id), pi->int_level, pi->pos_4b, pi->num_puns,
+	    pos_id, pi->int_level, pi->pos_4b, pi->num_puns,
 	    pi->num_luns, pi->num_ldns, le16toh(pi->num_bus),
 	    sc->sc_is_32bit_slot ? 32 : 16);
 #endif

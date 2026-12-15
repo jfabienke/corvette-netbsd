@@ -277,3 +277,5 @@ int emu_irq_asserted(void) { return g_irq_level; }
 void emu_set_fault_check_cond(int en) { g_corv->fault_check_cond = en; }
 uint8_t emu_disk11_last_lun(void) { return g_disk11.last_lun; }
 int emu_disk11_mode_select_writes(void) { return g_disk11.mode_select_writes; }
+const uint8_t *emu_disk4_sectors(void) { return g_disk4.sectors; }
+const uint8_t *emu_disk11_sectors(void) { return g_disk11.sectors; }

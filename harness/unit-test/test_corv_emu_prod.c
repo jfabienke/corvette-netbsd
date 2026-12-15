@@ -459,7 +459,52 @@ main(void)
 	assert(c->ldn[0].mapped == 0);
 	printf("[PASS] E9 (R8b): REMOVE_LDN against active cmd rejected; succeeds after completion\n");
 
+	/* ---- E10 (R15): Three-LDN interrupt fairness (FIFO prevents LDN 2 starvation) ---- */
+	corv_raise_irq(c, 0, IRQ_TYPE_SCB_COMPLETE);
+	corv_raise_irq(c, 1, IRQ_TYPE_SCB_COMPLETE);
+	corv_raise_irq(c, 2, IRQ_TYPE_SCB_COMPLETE);
+	int ldn_hits[3] = { 0, 0, 0 };
+	int ldn2_first_eoi = -1;
+	for (int k = 0; k < 1000; k++) {
+		assert(c->status & STATUS_IRQ);
+		uint8_t isr = corv_io_readb(6, c);
+		int ldn = isr & 0x0f;
+		assert((isr & 0xf0) == IRQ_TYPE_SCB_COMPLETE && ldn >= 0 && ldn <= 2);
+		ldn_hits[ldn]++;
+		if (ldn == 2 && ldn2_first_eoi < 0)
+			ldn2_first_eoi = k;
+		corv_io_writeb(4, (uint8_t)(ATTN_EOI | ldn), c);
+		/* Continuously replenish lower LDNs 0 and 1 on every EOI */
+		if (ldn == 0 || ldn == 1)
+			corv_raise_irq(c, ldn, IRQ_TYPE_SCB_COMPLETE);
+	}
+	/* Drain the 2 remaining replenished completions (LDN 0 and LDN 1) */
+	while (c->status & STATUS_IRQ) {
+		uint8_t isr = corv_io_readb(6, c);
+		corv_io_writeb(4, (uint8_t)(ATTN_EOI | (isr & 0x0f)), c);
+	}
+	assert(ldn2_first_eoi == 2 && ldn_hits[2] == 1 && g_irq_level == 0);
+	printf("[PASS] E10 (R15): Three-LDN FIFO interrupt delivery serves LDN 2 on EOI #2 (zero starvation)\n");
+
+	/* ---- E11 (R16): Queued SCB completion behind another LDN preserved when ABORT arrives ---- */
+	corv_raise_irq(c, 0, IRQ_TYPE_SCB_COMPLETE); /* Active in irq_status */
+	corv_raise_irq(c, 1, IRQ_TYPE_SCB_COMPLETE); /* Queued behind LDN 0 */
+	/* Submit ABORT on LDN 1 while LDN 1's 0x11 completion is still queued */
+	corv_io_writel(0, CMD_ABORT, c);
+	corv_io_writeb(4, ATTN_IMM_CMD | 1, c);
+	/* First active interrupt is still LDN 0 */
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	/* Next MUST be LDN 1's original SCB_COMPLETE (0x11), NOT overwritten by 0xA1 */
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 1));
+	corv_io_writeb(4, ATTN_EOI | 1, c);
+	/* Followed in order by LDN 1's ABORT IMM_COMPLETE (0xA1) */
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | 1));
+	corv_io_writeb(4, ATTN_EOI | 1, c);
+	assert(!(c->status & STATUS_IRQ) && g_irq_level == 0);
+	printf("[PASS] E11 (R16): Queued LDN 1 completion (0x11) preserved ahead of ABORT ack (0xA1)\n");
+
 	corv_close(c);
-	printf("ALL 9 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
+	printf("ALL 11 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
 	return 0;
 }

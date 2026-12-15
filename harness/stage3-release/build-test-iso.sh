@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and verify a bootable NetBSD/i386 test ISO containing GENERIC_CORVETTE
-# (with options MCAVERBOSE, SCSIDEBUG, DDB, VGA + serial console)
-# for community hardware testing on PS/2 Model 90/95 and PC Server 500.
+# Build and verify a bootable NetBSD/i386 test ISO containing PS2_CORVETTE
+# (default, ~3 MB lean PS/2 MCA kernel validated in Stage 2) or GENERIC_CORVETTE
+# (via CORV_KERNEL=GENERIC_CORVETTE), plus the patched /boot bootloader
+# (sys/arch/i386/stand/lib/getextmemx.c INT 15h AH=0xC7 fix).
 #
 # Unlike NetBSD's upstream distrib/i386/cdroms/Makefile.cdrom (which packages
-# netbsd-GENERIC.gz), this script explicitly stages the newly linked
-# GENERIC_CORVETTE/netbsd kernel into the ISO root and verifies it byte-for-byte.
+# netbsd-GENERIC.gz), this script explicitly stages the newly linked Corvette
+# kernel and patched /boot into the ISO root and verifies BOTH byte-for-byte.
 
 ROOT="${CORV_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 SRC="$ROOT/refs/netbsd-src"
 OBJ="$ROOT/build/obj-i386"
 TOOLS="$ROOT/build/tools-i386"
-KERNEL="$OBJ/sys/arch/i386/compile/GENERIC_CORVETTE/netbsd"
+CORV_KERNEL="${CORV_KERNEL:-PS2_CORVETTE}"
+KERNEL="$OBJ/sys/arch/i386/compile/${CORV_KERNEL}/netbsd"
 BOOTXX="$OBJ/sys/arch/i386/stand/cdboot/bootxx_cd9660"
 BOOTLOADER="$OBJ/sys/arch/i386/stand/boot/biosboot/boot"
+INTREE_BOOTLOADER="$SRC/sys/arch/i386/stand/boot/biosboot/boot"
 STAGE="${CORV_ISO_STAGE:-$ROOT/build/iso-stage-full}"
-OUT="$ROOT/build/netbsd-corvette-i386.iso"
+OUT="${CORV_ISO_OUT:-$ROOT/build/netbsd-corvette-${CORV_KERNEL,,}-i386.iso}"
 MAKEFS="$TOOLS/bin/nbmakefs"
 NM="$TOOLS/bin/i486--netbsdelf-nm"
 NPROC="${NPROC:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
@@ -27,13 +30,13 @@ if [ ! -d "$SRC" ]; then
     exit 1
 fi
 
-echo "==> Building GENERIC_CORVETTE kernel..."
+echo "==> Building ${CORV_KERNEL} kernel..."
 (
     cd "$SRC"
     ./build.sh -U -u -m i386 -j "$NPROC" \
         -O "$OBJ" -T "$TOOLS" \
         -V MKCTF=no \
-        kernel=GENERIC_CORVETTE
+        "kernel=${CORV_KERNEL}"
 )
 
 if [ ! -f "$KERNEL" ]; then
@@ -54,36 +57,45 @@ if [ ! -x "$MAKEFS" ]; then
 fi
 
 if [ ! -f "$BOOTXX" ]; then
-    echo "Error: bootxx_cd9660 not found at $BOOTXX" >&2
-    exit 1
+    if [ -f "$STAGE/usr/mdec/bootxx_cd9660" ]; then
+        BOOTXX="$STAGE/usr/mdec/bootxx_cd9660"
+    else
+        echo "Error: bootxx_cd9660 not found at $BOOTXX" >&2
+        exit 1
+    fi
 fi
 
 mkdir -p "$STAGE"
+BOOT_SRC=""
 if [ -f "$BOOTLOADER" ]; then
-    echo "==> Staging patched /boot bootloader from $BOOTLOADER..."
-    rm -f "$STAGE/boot"
-    cp "$BOOTLOADER" "$STAGE/boot"
-elif [ -f "$SRC/sys/arch/i386/stand/boot/biosboot/boot" ]; then
-    echo "==> Staging patched /boot bootloader from in-tree biosboot/boot..."
-    rm -f "$STAGE/boot"
-    cp "$SRC/sys/arch/i386/stand/boot/biosboot/boot" "$STAGE/boot"
-elif [ ! -f "$STAGE/boot" ]; then
-    echo "Error: NetBSD /boot bootloader not found in $STAGE or $BOOTLOADER" >&2
+    BOOT_SRC="$BOOTLOADER"
+elif [ -f "$INTREE_BOOTLOADER" ]; then
+    BOOT_SRC="$INTREE_BOOTLOADER"
+elif [ -f "$STAGE/boot" ]; then
+    BOOT_SRC="$STAGE/boot"
+else
+    echo "Error: NetBSD /boot bootloader not found in $STAGE, $BOOTLOADER, or $INTREE_BOOTLOADER" >&2
     exit 1
 fi
 
-if [ ! -f "$STAGE/boot.cfg" ]; then
-    cat > "$STAGE/boot.cfg" <<'EOF'
-banner=NetBSD/i386 IBM Corvette (0x8EFC) Live Test ISO
-menu=Boot GENERIC_CORVETTE (Serial com0 9600):consdev com0;boot netbsd -v
-menu=Boot GENERIC_CORVETTE (VGA console):consdev pc;boot netbsd -v
-menu=Boot GENERIC_CORVETTE (Single-user + DDB):consdev pc;boot netbsd -sv
+if [ "$BOOT_SRC" != "$STAGE/boot" ]; then
+    echo "==> Staging patched /boot bootloader from $BOOT_SRC..."
+    rm -f "$STAGE/boot"
+    cp "$BOOT_SRC" "$STAGE/boot"
+fi
+
+cat > "$STAGE/boot.cfg" <<EOF
+banner=NetBSD/i386 IBM Corvette (0x8EFC) Test ISO (${CORV_KERNEL})
+menu=Boot ${CORV_KERNEL} (Serial com0 9600):consdev com0;boot netbsd -v
+menu=Boot ${CORV_KERNEL} (VGA console):consdev pc;boot netbsd -v
+menu=Boot ${CORV_KERNEL} (VGA, disable fdc for Model 95):consdev pc;userconf disable fdc;boot netbsd -v
+menu=Boot ${CORV_KERNEL} (Single-user + DDB):consdev pc;boot netbsd -sv
 default=1
 timeout=3
 EOF
-fi
 
-echo "==> Staging GENERIC_CORVETTE kernel into $STAGE/netbsd..."
+echo "==> Staging ${CORV_KERNEL} kernel into $STAGE/netbsd..."
+rm -f "$STAGE/netbsd"
 cp "$KERNEL" "$STAGE/netbsd"
 
 echo "==> Packaging bootable ISO with nbmakefs..."
@@ -92,15 +104,23 @@ rm -f "$OUT"
     -o "rockridge,bootimage=i386;${BOOTXX},no-emul-boot" \
     "$OUT" "$STAGE"
 
-echo "==> Verifying packaged ISO kernel matches $KERNEL byte-for-byte..."
+echo "==> Verifying packaged ISO /netbsd and /boot byte-for-byte..."
 if command -v bsdtar >/dev/null 2>&1; then
     if ! bsdtar -xOf "$OUT" netbsd | cmp -s - "$KERNEL"; then
         echo "Error: packaged ISO /netbsd does not match $KERNEL!" >&2
         exit 1
     fi
+    if ! bsdtar -xOf "$OUT" boot | cmp -s - "$BOOT_SRC"; then
+        echo "Error: packaged ISO /boot does not match $BOOT_SRC!" >&2
+        exit 1
+    fi
 elif command -v isoinfo >/dev/null 2>&1; then
     if ! isoinfo -R -i "$OUT" -x /netbsd | cmp -s - "$KERNEL"; then
         echo "Error: packaged ISO /netbsd does not match $KERNEL!" >&2
+        exit 1
+    fi
+    if ! isoinfo -R -i "$OUT" -x /boot | cmp -s - "$BOOT_SRC"; then
+        echo "Error: packaged ISO /boot does not match $BOOT_SRC!" >&2
         exit 1
     fi
 else

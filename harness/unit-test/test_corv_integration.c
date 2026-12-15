@@ -31,6 +31,8 @@ extern int emu_irq_asserted(void);
 extern void emu_set_fault_check_cond(int en);
 extern uint8_t emu_disk11_last_lun(void);
 extern int emu_disk11_mode_select_writes(void);
+extern const uint8_t *emu_disk4_sectors(void);
+extern const uint8_t *emu_disk11_sectors(void);
 
 /* ---- Minimal NetBSD kernel shims backed by shared guest DMA RAM ---- */
 #ifndef __packed
@@ -462,9 +464,13 @@ main(void)
 	assert(memcmp(buf_a, buf_b, 512) == 0);
 	printf("[PASS] I4: Wide target 11 (pun[3]=1) + LUN 3 WRITE/READ round-trip verified\n");
 
-	/* ---- I5: Full 65,536-byte unaligned >16MB 17-segment zero-copy S/G DMA ---- */
-	for (i = 0; i < 65536; i++)
-		buf_a[i] = (uint8_t)((i * 13 + 7) & 0xff);
+	/* ---- I5 (R17): Full 65,536-byte unaligned >16MB 17-segment zero-copy S/G DMA ---- */
+	for (i = 0; i < 65536; i++) {
+		uint32_t page = (uint32_t)i >> 12;
+		uint32_t off = (uint32_t)i & 0xfffu;
+		buf_a[i] = (uint8_t)(((uint32_t)i * 13u) ^ (page * 73u + 0x5au) ^ (off >> 4));
+	}
+	assert(memcmp(buf_a, buf_a + 4096, 4096) != 0);
 	memset(buf_b, 0, 65536);
 
 	g_force_17seg_sg = true;
@@ -482,10 +488,21 @@ main(void)
 	assert(sc.sc_ccbs[0].ccb_dmamap->dm_nsegs == 17);
 	assert((le16toh(sc.sc_pool->scb[0].scb_enable) & CORV_ENA_SG_LIST) != 0);
 	assert(le32toh(sc.sc_pool->scb[0].scb_buf_len) == 17 * sizeof(struct corv_sge));
-	assert(le32toh(sc.sc_pool->sge[0][0].sge_addr) == 0x1020800u);
-	assert(le32toh(sc.sc_pool->sge[0][16].sge_addr) == 0x1030000u);
+	{
+		uint32_t exp_addr = 0x1020800u, tot = 0;
+		for (int s = 0; s < 17; s++) {
+			uint32_t exp_len = (s == 0 || s == 16) ? 2048u : 4096u;
+			assert(le32toh(sc.sc_pool->sge[0][s].sge_addr) == exp_addr);
+			assert(le32toh(sc.sc_pool->sge[0][s].sge_len) == exp_len);
+			exp_addr += exp_len;
+			tot += exp_len;
+		}
+		assert(tot == 65536u);
+	}
 	drive_async_completion(&sc);
 	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
+	/* Independently verify backing disk matches page-distinct payload before readback */
+	assert(memcmp(emu_disk4_sectors() + 16 * 512, buf_a, 65536) == 0);
 
 	xs.xs_control = XS_CTL_DATA_IN;
 	xs.cmd[0] = 0x28;
@@ -495,12 +512,22 @@ main(void)
 	assert(sc.sc_ccbs[0].ccb_dmamap->dm_nsegs == 17);
 	assert((le16toh(sc.sc_pool->scb[0].scb_enable) & CORV_ENA_SG_LIST) != 0);
 	assert(le32toh(sc.sc_pool->scb[0].scb_buf_len) == 17 * sizeof(struct corv_sge));
-	assert(le32toh(sc.sc_pool->sge[0][0].sge_addr) == 0x1040800u);
+	{
+		uint32_t exp_addr = 0x1040800u, tot = 0;
+		for (int s = 0; s < 17; s++) {
+			uint32_t exp_len = (s == 0 || s == 16) ? 2048u : 4096u;
+			assert(le32toh(sc.sc_pool->sge[0][s].sge_addr) == exp_addr);
+			assert(le32toh(sc.sc_pool->sge[0][s].sge_len) == exp_len);
+			exp_addr += exp_len;
+			tot += exp_len;
+		}
+		assert(tot == 65536u);
+	}
 	drive_async_completion(&sc);
 	g_force_17seg_sg = false;
 	assert(g_done_count == 1 && xs.error == XS_NOERROR && xs.resid == 0);
 	assert(memcmp(buf_a, buf_b, 65536) == 0);
-	printf("[PASS] I5: Full 65,536-byte >16MB unaligned 17-seg S/G DMA WRITE+READ verified\n");
+	printf("[PASS] I5 (R17): 65,536-byte >16MB page-distinct 17-seg S/G DMA + disk verify passed\n");
 
 	/* ---- I6: Fault-injected CHECK CONDITION maps to XS_BUSY + SCSI_CHECK ---- */
 	emu_set_fault_check_cond(1);
@@ -621,12 +648,60 @@ main(void)
 	assert(!sc.sc_ldn[0].ldn_busy && emu_irq_asserted() == 0);
 	printf("[PASS] I9 (R12): Round-robin LDN completion serves target 11 in %d tick(s) under LDN 0 load\n", ticks);
 
+	/* ---- I10 (R16): Queued completed write behind another LDN survives late ABORT ---- */
+	memset(buf_a, 0xcd, 512);
+	memset(&xs_low, 0, sizeof(xs_low));
+	xs_low.xs_periph = &p4;
+	xs_low.xs_control = XS_CTL_DATA_IN;
+	xs_low.cmdlen = 10;
+	xs_low.cmd[0] = 0x28;
+	xs_low.cmd[8] = 1;
+	xs_low.data = buf_b;
+	xs_low.datalen = 512;
+
+	memset(&xs_high, 0, sizeof(xs_high));
+	xs_high.xs_periph = &p11;
+	xs_high.xs_control = XS_CTL_DATA_OUT;
+	xs_high.cmdlen = 10;
+	xs_high.cmd[0] = 0x2a;
+	xs_high.cmd[5] = 2; /* LBA 2 */
+	xs_high.cmd[8] = 1;
+	xs_high.data = buf_a;
+	xs_high.datalen = 512;
+
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_high);
+	assert(sc.sc_ldn[0].ldn_busy && sc.sc_ldn[1].ldn_busy);
+
+	/* Complete BOTH SCBs in emulator WITHOUT calling corv_intr() yet so one sits queued */
+	emu_step_timer();
+	emu_step_timer();
+	assert(emu_irq_asserted() > 0 && !emu_timer_pending());
+	/* Backing disk already received the 0xCD write payload */
+	assert(memcmp(emu_disk11_sectors() + 2 * 512, buf_a, 512) == 0);
+
+	/* Fire timeout on LDN 1 -> driver sends CMD_ABORT while LDN 1's 0x11 is queued */
+	corv_timeout(&sc.sc_ccbs[1]);
+
+	/* Drain all interrupts via production corv_intr() */
+	int isr_loops = 0;
+	while (emu_irq_asserted() > 0 && isr_loops++ < 10)
+		corv_intr(&sc);
+	assert(emu_irq_asserted() == 0);
+	assert(g_done_count == 2);
+	assert(xs_low.error == XS_NOERROR);
+	/* Committed write MUST report XS_NOERROR (resid=0), NEVER XS_TIMEOUT! */
+	assert(xs_high.error == XS_NOERROR && xs_high.resid == 0);
+	assert(!sc.sc_ldn[1].ldn_busy && !sc.sc_ldn[1].ldn_abort_ack_pending);
+	printf("[PASS] I10 (R16): Queued write behind LDN 0 + late ABORT reports XS_NOERROR & drains 0xA1\n");
+
 	/* Cleanup allocated stub DMA maps */
 	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
 	for (i = 0; i < CORV_LDN_MAX; i++)
 		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
 	emu_close();
 
-	printf("ALL 9 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	printf("ALL 10 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
 	return 0;
 }
