@@ -96,6 +96,13 @@
 #define CORV_ASSIGN_REMOVE	1	/* Bit 23 = 1: Corvette = REMOVE ALL LDNs 0..14 (0xCF if any busy); Spock = remove single LDN */
 
 /*
+ * FEATURE CONTROL (0x040C) upper-16-bit parameter fields
+ */
+#define CORV_FEAT_TIMEOUT_MASK	0x1fff	/* Bits 28:16: watchdog timeout (s) */
+#define CORV_FEAT_RATE_SHIFT	13	/* Bits 31:29: ext sync rate index */
+#define CORV_FEAT_DEFAULT_TIMEOUT 45	/* Default 45s adapter timeout */
+
+/*
  * SCB Command Words (little-endian)
  */
 #define CORV_CMD_NO_SYNC	0x0040	/* Disable synchronous negotiation */
@@ -179,6 +186,30 @@ struct corv_scb {
 		uint8_t		cdb[12];
 	} scb_u2;
 } __packed;
+
+/*
+ * TSB Status Flags (tsb_retry_count upper bits) & Error Codes (Rev 0x77)
+ */
+#define CORV_TSB_FLAG_PHASE_ERR	0x1000	/* SCSI bus phase error */
+#define CORV_TSB_FLAG_ERR_LOG	0x4000	/* Error recorded in flash errlog */
+
+#define CORV_DEV_ERR_BUS_RESET	0x01	/* SCSI bus reset */
+#define CORV_DEV_ERR_PARITY	0x02	/* SCSI bus parity error */
+#define CORV_DEV_ERR_TERM0	0x04	/* Bus 0 termination power fault */
+#define CORV_DEV_ERR_TERM1	0x05	/* Bus 1 termination power fault */
+#define CORV_DEV_ERR_DIFF0	0x06	/* Bus 0 differential sense fault */
+#define CORV_DEV_ERR_DIFF1	0x07	/* Bus 1 differential sense fault */
+#define CORV_DEV_ERR_SELTIMEOUT	0x10	/* Target selection timeout */
+#define CORV_DEV_ERR_BUS_FREE	0x11	/* Unexpected SCSI bus free */
+#define CORV_DEV_ERR_PHASE	0x13	/* Unexpected SCSI bus phase */
+#define CORV_DEV_ERR_UNDERRUN	0x20	/* Data underrun */
+
+#define CORV_CMD_ERR_ABORTED	0x04	/* Command aborted */
+#define CORV_CMD_ERR_UNASSIGNED	0x0a	/* Unassigned LDN */
+#define CORV_CMD_ERR_DMA_0	0x20	/* MCA host-bus DMA error (0) */
+#define CORV_CMD_ERR_TIMEOUT	0x21	/* Adapter command watchdog timeout */
+#define CORV_CMD_ERR_DMA_2	0x22	/* MCA host-bus DMA error (2) */
+#define CORV_CMD_ERR_BUS_HUNG	0x24	/* SCSI bus hung */
 
 struct corv_tsb {
 	uint16_t	tsb_end_status;

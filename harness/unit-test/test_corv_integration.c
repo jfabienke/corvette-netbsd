@@ -29,6 +29,16 @@ extern int emu_timer_pending(void);
 extern void emu_step_timer(void);
 extern int emu_irq_asserted(void);
 extern void emu_set_fault_check_cond(int en);
+extern void emu_set_ldn_hung(int ldn, int hung);
+extern void emu_set_fault_ignore_abort(int en);
+extern void emu_set_fault_ignore_dev_reset(int en);
+extern int emu_get_sync_negotiated(int bus, int target);
+extern void emu_reset_cmd_counters(void);
+extern int emu_hw_reset_count(void);
+extern int emu_abort_cmd_count(void);
+extern int emu_dev_reset_count(void);
+extern int emu_soft_reset_count(void);
+extern int emu_feature_ctrl_count(void);
 extern void emu_set_separate_bus(int en);
 extern void emu_set_bus1_adapter_id(int id);
 extern uint8_t emu_disk11_last_lun(void);
@@ -885,12 +895,145 @@ main(void)
 	    sc.sc_nbus == 1 && sc.sc_ntargets == 8 && sc.sc_adapter_id[0] == 7);
 	printf("[PASS] I14 (F1/F4): Independent Bus 1 host ID (6) & Combined Mode (1 ch, 8 tgt) verified\n");
 
+	/* Cleanup Combined Mode instance from I14 */
+	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
+	for (i = 0; i < CORV_LDN_MAX; i++)
+		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
+
+	/* ---- I15 (Tier 1): Live end-to-end 4-tier escalation (Device Reset -> Soft Adapter Reset) ---- */
+	emu_init();
+	g_pool_ram_cursor = 0x1000;
+	memset(&sc, 0, sizeof(sc));
+	memset(&ma, 0, sizeof(ma));
+	g_dev_priv = &sc;
+	ma.ma_id = MCA_PRODUCT_IBM_SCSI2_FW;
+	ma.ma_slot = 2;
+	ma.ma_dmat = &g_default_dmat;
+	for (i = 2; i <= 5; i++)
+		ma.ma_pos[i] = emu_mca_read((uint16_t)i);
+	corv_mca_attach(NULL, (device_t)1, &ma);
+	assert(!sc.sc_offline && sc.sc_separate_bus && sc.sc_ntargets == 16);
+
+	buf_a = emu_ram_base() + 0x1020800;
+	buf_b = emu_ram_base() + 0x1040800;
+	memset(&xs_low, 0, sizeof(xs_low));
+	xs_low.xs_periph = &p4;
+	xs_low.xs_control = XS_CTL_DATA_IN;
+	xs_low.cmdlen = 10;
+	xs_low.cmd[0] = 0x28;
+	xs_low.cmd[8] = 1;
+	xs_low.data = buf_a;
+	xs_low.datalen = 512;
+
+	memset(&xs_high, 0, sizeof(xs_high));
+	xs_high.xs_periph = &p11;
+	xs_high.xs_control = XS_CTL_DATA_IN;
+	xs_high.cmdlen = 10;
+	xs_high.cmd[0] = 0x28;
+	xs_high.cmd[8] = 1;
+	xs_high.data = buf_b;
+	xs_high.datalen = 512;
+
+	/* Part A: Target 4 hangs & refuses ABORT -> Device Reset recovers target 4 while target 11 finishes! */
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_high);
+	assert(sc.sc_ldn[0].ldn_busy && sc.sc_ldn[1].ldn_busy && sc.sc_active_count == 2);
+	emu_set_ldn_hung(0, 1);
+	emu_set_fault_ignore_abort(1);
+	emu_reset_cmd_counters();
+
+	/* Timeout #1: ABORT ignored by hung target 4 */
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(emu_abort_cmd_count() == 1 && emu_dev_reset_count() == 0);
+	assert(emu_irq_asserted() == 0 && sc.sc_ldn[0].ldn_busy && sc.sc_ldn[1].ldn_busy);
+
+	/* Timeout #2: Surgical Device Reset recovers target 4, leaving target 11 active */
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(emu_dev_reset_count() == 1 && emu_soft_reset_count() == 0 &&
+	    emu_hw_reset_count() == 0);
+	assert(emu_irq_asserted() > 0);
+	assert(corv_intr(&sc) == 1);
+	assert(emu_irq_asserted() == 0);
+	assert(xs_low.error == XS_TIMEOUT && !sc.sc_ldn[0].ldn_busy);
+	assert(sc.sc_ldn[1].ldn_busy && sc.sc_active_count == 1 && sc.sc_reset_gen == 0);
+
+	/* Target 11 completes cleanly without interruption */
+	drive_async_completion(&sc);
+	assert(xs_high.error == XS_NOERROR && !sc.sc_ldn[1].ldn_busy &&
+	    sc.sc_active_count == 0 && g_done_count == 2);
+
+	/* Part B: Target 4 refuses BOTH ABORT & Device Reset -> Soft Adapter Reset (0xAF) avoids HW reset! */
+	xs_low.error = 0;
+	xs_high.error = 0;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_high);
+	assert(sc.sc_ldn[0].ldn_busy && sc.sc_ldn[1].ldn_busy);
+	emu_set_ldn_hung(0, 1);
+	emu_set_fault_ignore_abort(1);
+	emu_set_fault_ignore_dev_reset(1);
+	emu_reset_cmd_counters();
+
+	corv_timeout(&sc.sc_ccbs[0]); /* Phase 1: ABORT ignored */
+	corv_timeout(&sc.sc_ccbs[0]); /* Phase 2: Device Reset ignored */
+	corv_timeout(&sc.sc_ccbs[0]); /* Phase 3: Soft Adapter Reset (0x0400 on 0xF -> 0xAF) */
+	assert(emu_abort_cmd_count() == 1 && emu_dev_reset_count() == 1 &&
+	    emu_soft_reset_count() == 1 && emu_hw_reset_count() == 0);
+	assert(!sc.sc_offline && sc.sc_reset_gen == 1 && sc.sc_active_count == 0);
+	assert(g_done_count == 2 && xs_low.error == XS_TIMEOUT && xs_high.error == XS_RESET);
+	assert(emu_irq_asserted() == 0);
+
+	/* Both targets recover cleanly for subsequent I/O */
+	emu_set_fault_ignore_abort(0);
+	emu_set_fault_ignore_dev_reset(0);
+	xs_low.error = 0;
+	xs_high.error = 0;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	drive_async_completion(&sc);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_high);
+	drive_async_completion(&sc);
+	assert(g_done_count == 2 && xs_low.error == XS_NOERROR && xs_high.error == XS_NOERROR);
+	printf("[PASS] I15 (Tier 1): Live 4-tier escalation (Device Reset preserves peer; Soft Adapter Reset avoids HW reset)\n");
+
+	/* ---- I16 (Tier 1): Live corv_set_nosync_locked(true) clears sync_negotiated via 0x040C ---- */
+	assert(emu_get_sync_negotiated(0, 4) == 1); /* Target 4 negotiated sync on previous normal I/O */
+	emu_reset_cmd_counters();
+	mutex_enter(&sc.sc_lock);
+	assert(corv_set_nosync_locked(&sc, true) == 0);
+	mutex_exit(&sc.sc_lock);
+	assert(sc.sc_nosync && emu_feature_ctrl_count() == 1 && emu_irq_asserted() == 0);
+	assert(emu_get_sync_negotiated(0, 4) == 0); /* Cleared live by FEATURE CONTROL 0x040C! */
+
+	/* Next command on target 4 carries CORV_CMD_NO_SYNC and stays async (sync_negotiated == 0) */
+	xs_low.error = 0;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	assert((le16toh(sc.sc_pool->scb[0].scb_cmd) & CORV_CMD_NO_SYNC) != 0);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs_low.error == XS_NOERROR);
+	assert(emu_get_sync_negotiated(0, 4) == 0);
+
+	/* Re-enabling sync allows target 4 to negotiate sync again on next command */
+	mutex_enter(&sc.sc_lock);
+	assert(corv_set_nosync_locked(&sc, false) == 0);
+	mutex_exit(&sc.sc_lock);
+	assert(!sc.sc_nosync && emu_feature_ctrl_count() == 2);
+	xs_low.error = 0;
+	g_done_count = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_low);
+	drive_async_completion(&sc);
+	assert(g_done_count == 1 && xs_low.error == XS_NOERROR);
+	assert(emu_get_sync_negotiated(0, 4) == 1);
+	printf("[PASS] I16 (Tier 1): Live corv_set_nosync_locked() clears emulator sync_negotiated via 0x040C\n");
+
 	/* Cleanup allocated stub DMA maps */
 	bus_dmamap_destroy(sc.sc_dmat, sc.sc_pool_map);
 	for (i = 0; i < CORV_LDN_MAX; i++)
 		bus_dmamap_destroy(sc.sc_data_dmat, sc.sc_ccbs[i].ccb_dmamap);
 	emu_close();
 
-	printf("ALL 14 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
+	printf("ALL 16 COMBINED DRIVER-EMULATOR INTEGRATION TESTS PASSED.\n");
 	return 0;
 }

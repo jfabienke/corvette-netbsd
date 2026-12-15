@@ -198,6 +198,16 @@ static struct {
 	const uint8_t *pos_resp_data;
 	size_t pos_resp_len;
 	bool auto_pos_scb_ok;
+	int hw_reset_count;
+	int abort_cmd_count;
+	int dev_reset_cmd_count;
+	int soft_reset_cmd_count;
+	int feat_ctrl_cmd_count;
+	uint32_t last_feat_ctrl_cir;
+	bool auto_soft_reset_ack;
+	bool auto_feat_ctrl_ack;
+	char last_err_msg[256];
+	int err_msg_count;
 } g_hw;
 
 static bool g_panic_armed;
@@ -269,7 +279,14 @@ static void delay(int us) { (void)us; }
 static void aprint_normal(const char *fmt, ...) { (void)fmt; }
 static void aprint_normal_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
 static void aprint_verbose_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
-static void aprint_error_dev(device_t d, const char *fmt, ...) { (void)d; (void)fmt; }
+static void aprint_error_dev(device_t d, const char *fmt, ...) {
+	va_list ap;
+	(void)d;
+	va_start(ap, fmt);
+	vsnprintf(g_hw.last_err_msg, sizeof(g_hw.last_err_msg), fmt, ap);
+	va_end(ap);
+	g_hw.err_msg_count++;
+}
 static int scsiprint(void *a, const char *p) { (void)a; (void)p; return 0; }
 static void config_found(device_t d, void *a, int (*p)(void *, const char *), int f) {
 	(void)d; (void)a; (void)p; (void)f;
@@ -310,6 +327,7 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 		uint8_t prev = g_hw.bcr;
 		g_hw.bcr = val;
 		if (val & 0x80) {
+			g_hw.hw_reset_count++;
 			g_hw.isr_head = g_hw.isr_tail = 0;
 			g_hw.bsr = 0x01; /* BUSY */
 		} else if (prev & 0x80) {
@@ -323,6 +341,7 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 	} else if (reg == 4) { /* ATTN */
 		g_hw.last_attn = val;
 		uint8_t req = val & 0xf0;
+		uint8_t ldn = val & 0x0f;
 		if (req == 0xe0) { /* EOI */
 			if (g_hw.isr_head < g_hw.isr_tail)
 				g_hw.isr_head++;
@@ -345,6 +364,21 @@ bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t reg, uint8
 					    !g_hw.suppress_set_ack)
 						hw_push_isr(0xa0 | 0x0f);
 				}
+			} else if (cmd == 0x040f) { /* ABORT */
+				g_hw.abort_cmd_count++;
+			} else if (cmd == 0x0400) { /* RESET */
+				if (ldn == 0x0f) {
+					g_hw.soft_reset_cmd_count++;
+					if (g_hw.auto_soft_reset_ack)
+						hw_push_isr(0xa0 | 0x0f);
+				} else {
+					g_hw.dev_reset_cmd_count++;
+				}
+			} else if (cmd == 0x040c) { /* FEATURE CONTROL */
+				g_hw.feat_ctrl_cmd_count++;
+				g_hw.last_feat_ctrl_cir = g_hw.cir;
+				if (g_hw.auto_feat_ctrl_ack)
+					hw_push_isr((uint8_t)(0xa0 | ldn));
 			}
 		} else if (req == 0x30 && (val & 0x0f) == 0x0f && g_hw.auto_pos_scb_ok) {
 			if (g_hw.pos_target_buf != NULL && g_hw.pos_resp_data != NULL &&
@@ -452,6 +486,8 @@ init_test_sc(struct corv_softc *sc, struct corv_dma_pool *pool,
 	sc->sc_dev = (device_t)1;
 	sc->sc_is_corvette = true;
 	sc->sc_separate_bus = true;
+	sc->sc_fw_timeout = CORV_FEAT_DEFAULT_TIMEOUT;
+	sc->sc_ext_rate = 3;
 	sc->sc_adapter_id[0] = 7;
 	sc->sc_adapter_id[1] = 7;
 	sc->sc_ntargets = 16;
@@ -1147,6 +1183,200 @@ main(void)
 	    g_hw.assign_set_count == 0);
 	printf("[PASS] T24 (F6): HW Reset 0x3F accepted (non-reset 0x3F rejected); odd CDB rejected cleanly\n");
 
-	printf("ALL 25 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
+	/* ---- T25 (Tier 1): TSB error classification & physical fault / trace / errlog logging ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_debug = false; /* Faults MUST log even when sc_debug == false */
+	g_hw.auto_imm_ack = true;
+
+	/* 1. cmd_error=0x21 (watchdog timeout) -> XS_TIMEOUT + trace + [flash errlog] */
+	xs.error = 0;
+	xs.status = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_dev_status = SCSI_CHECK; /* Must NOT override watchdog timeout */
+	pool.tsb[0].tsb_dev_error = 0x00;
+	pool.tsb[0].tsb_cmd_error = CORV_CMD_ERR_TIMEOUT;
+	pool.tsb[0].tsb_retry_count = htole16(CORV_TSB_FLAG_ERR_LOG);
+	pool.tsb[0].tsb_reserved2 = htole16(0x1234);
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.status == SCSI_OK && xs.error == XS_TIMEOUT);
+	assert(strstr(g_hw.last_err_msg, "watchdog timeout") != NULL);
+	assert(strstr(g_hw.last_err_msg, "trace=0x1234") != NULL);
+	assert(strstr(g_hw.last_err_msg, "[flash errlog]") != NULL);
+
+	/* 2. dev_error=0x01 (SCSI bus reset) -> XS_RESET */
+	xs.error = 0;
+	xs.status = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_dev_status = SCSI_CHECK;
+	pool.tsb[0].tsb_dev_error = CORV_DEV_ERR_BUS_RESET;
+	pool.tsb[0].tsb_cmd_error = 0x00;
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.status == SCSI_OK && xs.error == XS_RESET);
+
+	/* 3. dev_error=0x04 (Bus 0 termination power fault) + errlog */
+	g_hw.last_err_msg[0] = '\0';
+	xs.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_dev_error = CORV_DEV_ERR_TERM0;
+	pool.tsb[0].tsb_retry_count = htole16(CORV_TSB_FLAG_ERR_LOG);
+	pool.tsb[0].tsb_reserved2 = htole16(0xabcd);
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.error == XS_DRIVER_STUFFUP);
+	assert(strstr(g_hw.last_err_msg, "Bus 0 termination power fault") != NULL);
+	assert(strstr(g_hw.last_err_msg, "trace=0xabcd") != NULL);
+	assert(strstr(g_hw.last_err_msg, "[flash errlog]") != NULL);
+
+	/* 4. dev_error=0x06 (Bus 0 differential sense fault) without errlog */
+	g_hw.last_err_msg[0] = '\0';
+	xs.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_dev_error = CORV_DEV_ERR_DIFF0;
+	pool.tsb[0].tsb_retry_count = 0;
+	pool.tsb[0].tsb_reserved2 = htole16(0x0042);
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.error == XS_DRIVER_STUFFUP);
+	assert(strstr(g_hw.last_err_msg, "Bus 0 differential sense fault") != NULL);
+	assert(strstr(g_hw.last_err_msg, "trace=0x0042") != NULL);
+	assert(strstr(g_hw.last_err_msg, "[flash errlog]") == NULL);
+
+	/* 5. dev_error=0x02 (SCSI bus parity error) + errlog */
+	g_hw.last_err_msg[0] = '\0';
+	xs.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs);
+	pool.tsb[0].tsb_dev_error = CORV_DEV_ERR_PARITY;
+	pool.tsb[0].tsb_retry_count = htole16(CORV_TSB_FLAG_ERR_LOG);
+	pool.tsb[0].tsb_reserved2 = htole16(0x7788);
+	hw_push_isr(CORV_ISR_CMD_FAIL | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(xs.error == XS_DRIVER_STUFFUP);
+	assert(strstr(g_hw.last_err_msg, "SCSI bus parity error") != NULL);
+	assert(strstr(g_hw.last_err_msg, "trace=0x7788") != NULL);
+	assert(strstr(g_hw.last_err_msg, "[flash errlog]") != NULL);
+	printf("[PASS] T25 (Tier 1): TSB cmd_err=0x21->XS_TIMEOUT, dev_err=0x01->XS_RESET & physical fault/trace/errlog\n");
+
+	/* ---- T26 (Tier 1): 4-tier escalation: ABORT timeout -> Device Reset recovers single LDN ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	struct scsipi_periph periph5 = { .periph_target = 5, .periph_lun = 0 };
+	struct scsipi_xfer xs_t4 = xs, xs_t5 = xs;
+	xs_t4.xs_periph = &periph;
+	xs_t4.error = 0;
+	xs_t5.xs_periph = &periph5;
+	xs_t5.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_t4);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_t5);
+	assert(sc.sc_ldn[0].ldn_busy && sc.sc_ldn[1].ldn_busy && sc.sc_active_count == 2);
+
+	/* Phase 1: ABORT on LDN 0 */
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(g_hw.abort_cmd_count == 1 && g_hw.dev_reset_cmd_count == 0);
+	assert((sc.sc_ccbs[0].ccb_flags & CORV_CCB_ABORTING) != 0);
+	assert((sc.sc_ccbs[0].ccb_flags & CORV_CCB_DEV_RESETTING) == 0);
+	assert(sc.sc_ccbs[0].ccb_armed && sc.sc_reset_gen == 0);
+
+	/* Phase 2: ABORT timed out -> surgical Device Reset (0x0400 on LDN 0) */
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(g_hw.dev_reset_cmd_count == 1 && g_hw.soft_reset_cmd_count == 0 &&
+	    g_hw.hw_reset_count == 0 && sc.sc_reset_gen == 0);
+	assert((sc.sc_ccbs[0].ccb_flags & CORV_CCB_DEV_RESETTING) != 0);
+	assert(sc.sc_ccbs[0].ccb_armed && sc.sc_ldn[1].ldn_busy);
+
+	/* Device Reset succeeds (0xA0 on LDN 0): frees ONLY LDN 0, leaves LDN 1 untouched! */
+	hw_push_isr(CORV_ISR_IMM_OK | 0);
+	assert(corv_intr(&sc) == 1);
+	assert(!sc.sc_ldn[0].ldn_busy && xs_t4.error == XS_TIMEOUT && !ccb_maps[0].loaded);
+	assert(sc.sc_ldn[1].ldn_busy && ccb_maps[1].loaded && sc.sc_active_count == 1);
+
+	/* LDN 1 finishes normally */
+	hw_push_isr(CORV_ISR_SCB_OK | 1);
+	assert(corv_intr(&sc) == 1);
+	assert(!sc.sc_ldn[1].ldn_busy && xs_t5.error == XS_NOERROR && sc.sc_active_count == 0);
+	printf("[PASS] T26 (Tier 1): ABORT timeout -> Device Reset (0x0400 on ldn) recovers single LDN, preserves peer\n");
+
+	/* ---- T27 (Tier 1): ABORT + Device Reset timeout -> Soft Adapter Reset (0xAF) avoids BCR HW reset ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	g_hw.auto_imm_ack = true;
+	g_hw.auto_soft_reset_ack = true;
+	xs_t4 = xs;
+	xs_t4.xs_periph = &periph;
+	xs_t4.error = 0;
+	xs_t5 = xs;
+	xs_t5.xs_periph = &periph5;
+	xs_t5.error = 0;
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_t4);
+	corv_scsipi_request(&sc.sc_chan[0], ADAPTER_REQ_RUN_XFER, &xs_t5);
+	assert(sc.sc_active_count == 2);
+
+	/* Phase 1 (ABORT) -> Phase 2 (Device Reset) -> Phase 3 (Soft Adapter Reset -> 0xAF) */
+	corv_timeout(&sc.sc_ccbs[0]);
+	corv_timeout(&sc.sc_ccbs[0]);
+	corv_timeout(&sc.sc_ccbs[0]);
+	assert(g_hw.abort_cmd_count == 1 && g_hw.dev_reset_cmd_count == 1 &&
+	    g_hw.soft_reset_cmd_count == 1);
+	assert(g_hw.hw_reset_count == 0); /* NEVER triggered BCR bit 7 HW reset! */
+	assert(!sc.sc_offline && sc.sc_reset_gen == 1 && sc.sc_active_count == 0);
+	assert(g_hw.assign_remove_count == 1);
+	assert(xs_t4.error == XS_TIMEOUT && xs_t5.error == XS_RESET);
+	assert(!ccb_maps[0].loaded && !ccb_maps[1].loaded);
+	printf("[PASS] T27 (Tier 1): ABORT + Device Reset timeout -> Soft Adapter Reset (0xAF) without BCR HW reset\n");
+
+	/* ---- T28 (Tier 1): corv_set_nosync_locked() issues FEATURE CONTROL (0x040C) with valid ext_rate ---- */
+	hw_reset_state();
+	init_test_sc(&sc, &pool, &pool_map, ccb_maps);
+	sc.sc_mca_id = CORV_MCA_ID_CORVETTE;
+	sc.sc_is_corvette = true;
+	g_hw.pos_target_buf = pool.pos_buf.raw;
+	g_hw.auto_pos_scb_ok = true;
+	g_hw.auto_feat_ctrl_ack = true;
+	memset(&pi_sim, 0, sizeof(pi_sim));
+	pi_sim.pos_id = htole16(CORV_MCA_ID_CORVETTE);
+	pi_sim.pos_3a = 0xec;
+	pi_sim.pos_2 = CORV_POS2_ENABLE;
+	pi_sim.int_level = 14;
+	pi_sim.pos_4a = 0x38;
+	pi_sim.connector_size = htole16(0x0077);
+	pi_sim.num_luns = 32;
+	pi_sim.num_puns = 30;
+	pi_sim.num_ldns = 16;
+	pi_sim.pos_4b = CORV_POS4B_SEPARATE_BUS; /* Fast Ext (0x04) disabled -> rate 3 */
+	pi_sim.num_bus = htole16(1);
+	g_hw.pos_resp_data = (const uint8_t *)&pi_sim;
+	g_hw.pos_resp_len = sizeof(pi_sim);
+
+	sc.sc_hba_busy = true;
+	assert(corv_get_pos_info(&sc) == 0);
+	sc.sc_hba_busy = false;
+	assert(sc.sc_ext_rate == 3);
+
+	mutex_enter(&sc.sc_lock);
+	assert(corv_set_nosync_locked(&sc, true) == 0);
+	mutex_exit(&sc.sc_lock);
+	assert(sc.sc_nosync && !sc.sc_hba_busy && g_hw.feat_ctrl_cmd_count == 1);
+	assert(g_hw.last_feat_ctrl_cir ==
+	    (CORV_IMM_FEATURE_CTRL | (45u << 16) | (3u << 29)));
+
+	/* Now enable CORV_POS7_FAST_EXT (0x04) -> ext_rate = 0 */
+	pi_sim.pos_4b = CORV_POS4B_SEPARATE_BUS | CORV_POS7_FAST_EXT;
+	sc.sc_hba_busy = true;
+	assert(corv_get_pos_info(&sc) == 0);
+	sc.sc_hba_busy = false;
+	assert(sc.sc_ext_rate == 0);
+
+	mutex_enter(&sc.sc_lock);
+	assert(corv_set_nosync_locked(&sc, false) == 0);
+	mutex_exit(&sc.sc_lock);
+	assert(!sc.sc_nosync && !sc.sc_hba_busy && g_hw.feat_ctrl_cmd_count == 2);
+	assert(g_hw.last_feat_ctrl_cir ==
+	    (CORV_IMM_FEATURE_CTRL | (45u << 16) | (0u << 29)));
+	printf("[PASS] T28 (Tier 1): corv_set_nosync_locked() issues FEATURE CONTROL (0x040C) with ext_rate 3 & 0\n");
+
+	printf("ALL 29 PRODUCTION DRIVER REGRESSION TESTS PASSED.\n");
 	return 0;
 }

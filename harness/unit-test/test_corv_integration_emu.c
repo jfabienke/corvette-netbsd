@@ -213,6 +213,11 @@ scsi_device_command_phase1(scsi_device_t *dev)
 
 /* ---- Bridge API consumed by test_corv_integration.c (Driver TU) ---- */
 static corvette_t *g_corv;
+static int g_hw_reset_count;
+static int g_abort_cmd_count;
+static int g_dev_reset_count;
+static int g_soft_reset_count;
+static int g_feature_ctrl_count;
 
 uint8_t *emu_ram_base(void) { return g_sim_ram; }
 size_t emu_ram_size(void) { return SIM_RAM_SIZE; }
@@ -271,6 +276,21 @@ uint8_t emu_io_read1(uint16_t reg) {
 void emu_io_write1(uint16_t reg, uint8_t val) {
 	if (!(g_corv->pos_regs[2] & 0x01))
 		return;
+	if ((reg & 7) == 5 && (val & CTRL_RESET))
+		g_hw_reset_count++;
+	if ((reg & 7) == 4 && (val & 0xf0) == ATTN_IMM_CMD) {
+		uint16_t cmd = (uint16_t)(g_corv->cir & 0xffff);
+		int ldn = val & 0x0f;
+		if (cmd == CMD_ABORT)
+			g_abort_cmd_count++;
+		else if (cmd == CMD_RESET) {
+			if (ldn == CORV_LDN_HBA)
+				g_soft_reset_count++;
+			else
+				g_dev_reset_count++;
+		} else if (cmd == CMD_FEATURE_CTRL)
+			g_feature_ctrl_count++;
+	}
 	corv_io_writeb(reg, val, g_corv);
 }
 void emu_io_write4(uint16_t reg, uint32_t val) {
@@ -287,6 +307,29 @@ void emu_step_timer(void) {
 }
 int emu_irq_asserted(void) { return g_irq_level; }
 void emu_set_fault_check_cond(int en) { g_corv->fault_check_cond = en; }
+void emu_set_ldn_hung(int ldn, int hung) {
+	if (ldn >= 0 && ldn < CORV_LDN_MAX)
+		g_corv->ldn[ldn].hung = hung;
+}
+void emu_set_fault_ignore_abort(int en) { g_corv->fault_ignore_abort = en; }
+void emu_set_fault_ignore_dev_reset(int en) { g_corv->fault_ignore_dev_reset = en; }
+int emu_get_sync_negotiated(int bus, int target) {
+	if (bus < 0 || bus >= 2 || target < 0 || target >= 16)
+		return 0;
+	return g_corv->sync_negotiated[bus][target];
+}
+void emu_reset_cmd_counters(void) {
+	g_hw_reset_count = 0;
+	g_abort_cmd_count = 0;
+	g_dev_reset_count = 0;
+	g_soft_reset_count = 0;
+	g_feature_ctrl_count = 0;
+}
+int emu_hw_reset_count(void) { return g_hw_reset_count; }
+int emu_abort_cmd_count(void) { return g_abort_cmd_count; }
+int emu_dev_reset_count(void) { return g_dev_reset_count; }
+int emu_soft_reset_count(void) { return g_soft_reset_count; }
+int emu_feature_ctrl_count(void) { return g_feature_ctrl_count; }
 void emu_set_separate_bus(int en) {
 	corv_mca_write(7, en ? 0x08 : 0x00, g_corv);
 }

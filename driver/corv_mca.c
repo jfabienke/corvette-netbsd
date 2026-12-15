@@ -60,6 +60,7 @@ struct corv_ccb {
 #define CORV_CCB_ACTIVE		0x01
 #define CORV_CCB_SMALL_WRITE	0x02
 #define CORV_CCB_ABORTING	0x04
+#define CORV_CCB_DEV_RESETTING	0x08
 };
 
 struct corv_ldn {
@@ -103,6 +104,8 @@ struct corv_softc {
 	bool			 sc_nosync;	/* Force CORV_CMD_NO_SYNC */
 	bool			 sc_nodiscon;	/* Force CORV_CMD_NO_DISCONNECT */
 	bool			 sc_debug;	/* Verbose POS/TSB logging */
+	uint16_t		 sc_fw_timeout;	/* Firmware watchdog timeout (s) */
+	uint8_t			 sc_ext_rate;	/* External bus sync rate index */
 	uint16_t		 sc_target_nosync[CORV_MAX_BUS];
 	int			 sc_nbus;
 	int			 sc_ntargets;
@@ -153,9 +156,13 @@ static int	corv_wait_not_busy(struct corv_softc *, int);
 static int	corv_wait_cmd_empty(struct corv_softc *, int);
 static int	corv_issue_cmd(struct corv_softc *, uint32_t, uint8_t);
 static int	corv_poll_hba(struct corv_softc *, int, uint8_t);
+static int	corv_soft_adapter_reset_raw(struct corv_softc *);
 static int	corv_hw_reset_raw(struct corv_softc *);
 static void	corv_hba_reset_locked(struct corv_softc *, int);
 static int	corv_get_pos_info(struct corv_softc *);
+static int	corv_feature_control_locked(struct corv_softc *, int,
+		    uint16_t, uint8_t);
+static int	corv_set_nosync_locked(struct corv_softc *, bool);
 static int	corv_assign_ldn(struct corv_softc *, int, int, int, int, int);
 static int	corv_alloc_ldn(struct corv_softc *, int, int, int);
 
@@ -274,6 +281,24 @@ corv_poll_hba(struct corv_softc *sc, int timeout_us, uint8_t expected_event)
 }
 
 /*
+ * Perform a soft adapter reset (IM_RESET 0x0400 on LDN 0xF -> 0xAF).
+ * On Corvette Rev 0x77, this halts all active MCA DMA, cancels all active
+ * LDNs 0..14, and resets the SCSI buses without rebooting the 80C186.
+ */
+static int
+corv_soft_adapter_reset_raw(struct corv_softc *sc)
+{
+	int err;
+
+	err = corv_issue_cmd(sc, CORV_IMM_RESET,
+	    CORV_ATTN_IMM_CMD | CORV_LDN_HBA);
+	if (err != 0)
+		return err;
+
+	return corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_IMM_OK);
+}
+
+/*
  * Perform low-level hardware reset and drain the post-reset 0x0F (or 0x3F
  * bus-fault warning) interrupt. Leaves DMA enabled and host interrupts masked
  * on success; on failure, disables DMA and interrupts before returning.
@@ -355,6 +380,7 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 	int ndone = 0, i, err;
 	bool remove_failed = false;
 	bool isolated_offline = false;
+	bool soft_ok = false;
 
 	if (sc->sc_resetting || sc->sc_offline)
 		return;
@@ -362,41 +388,61 @@ corv_hba_reset_locked(struct corv_softc *sc, int timedout_ldn)
 	sc->sc_hba_busy = true;
 	sc->sc_reset_gen++;
 
-	aprint_error_dev(sc->sc_dev,
-	    "escalating to hardware reset to quiesce DMA (ldn %d)\n",
-	    timedout_ldn);
-
 	/*
-	 * 1. Quiesce all adapter DMA via hardware reset BEFORE unloading any
-	 *    DMA mappings or releasing buffers back to NetBSD.
+	 * 1. Quiesce all adapter DMA BEFORE unloading any DMA mappings or
+	 *    releasing buffers back to NetBSD.
+	 *    On Corvette I/O escalations (timedout_ldn != CORV_LDN_HBA), try
+	 *    a soft adapter reset (IM_RESET on LDN 0xF -> 0xAF) first so DMA
+	 *    halts and SCSI buses reset without rebooting the 80C186.
 	 */
-	err = corv_hw_reset_raw(sc);
-	if (err != 0) {
-		corv_write_1(sc, CORV_REG_BCR, 0);
-		if (corv_mca_isolate_slot(sc)) {
-			aprint_error_dev(sc->sc_dev,
-			    "hardware reset failed (%d); isolated MCA slot %d "
-			    "via POS2 and taking adapter offline\n",
-			    err, sc->sc_slot + 1);
-			isolated_offline = true;
+	if (sc->sc_is_corvette && timedout_ldn != CORV_LDN_HBA) {
+		aprint_error_dev(sc->sc_dev,
+		    "escalating to soft adapter reset to quiesce DMA "
+		    "(ldn %d)\n", timedout_ldn);
+		if (corv_soft_adapter_reset_raw(sc) == 0) {
+			soft_ok = true;
 		} else {
 			aprint_error_dev(sc->sc_dev,
-			    "hardware reset failed (%d) and MCA slot isolation "
-			    "unconfirmed; taking adapter offline and retaining "
-			    "DMA ownership\n", err);
-			for (i = 0; i < CORV_LDN_MAX; i++) {
-				if ((sc->sc_ldn[i].ldn_busy &&
-				     sc->sc_ldn[i].ldn_ccb != NULL) ||
-				    sc->sc_ldn[i].ldn_abort_ack_pending)
-					corv_cancel_callout_locked(sc,
-					    &sc->sc_ccbs[i]);
-				sc->sc_ldn[i].ldn_reserved = false;
-				sc->sc_ldn[i].ldn_abort_ack_pending = false;
+			    "soft adapter reset failed; escalating to hardware "
+			    "reset (ldn %d)\n", timedout_ldn);
+		}
+	} else {
+		aprint_error_dev(sc->sc_dev,
+		    "escalating to hardware reset to quiesce DMA (ldn %d)\n",
+		    timedout_ldn);
+	}
+
+	if (!soft_ok) {
+		err = corv_hw_reset_raw(sc);
+		if (err != 0) {
+			corv_write_1(sc, CORV_REG_BCR, 0);
+			if (corv_mca_isolate_slot(sc)) {
+				aprint_error_dev(sc->sc_dev,
+				    "hardware reset failed (%d); isolated MCA "
+				    "slot %d via POS2 and taking adapter "
+				    "offline\n", err, sc->sc_slot + 1);
+				isolated_offline = true;
+			} else {
+				aprint_error_dev(sc->sc_dev,
+				    "hardware reset failed (%d) and MCA slot "
+				    "isolation unconfirmed; taking adapter "
+				    "offline and retaining DMA ownership\n",
+				    err);
+				for (i = 0; i < CORV_LDN_MAX; i++) {
+					if ((sc->sc_ldn[i].ldn_busy &&
+					     sc->sc_ldn[i].ldn_ccb != NULL) ||
+					    sc->sc_ldn[i].ldn_abort_ack_pending)
+						corv_cancel_callout_locked(sc,
+						    &sc->sc_ccbs[i]);
+					sc->sc_ldn[i].ldn_reserved = false;
+					sc->sc_ldn[i].ldn_abort_ack_pending =
+					    false;
+				}
+				sc->sc_offline = true;
+				sc->sc_hba_busy = false;
+				sc->sc_resetting = false;
+				return;
 			}
-			sc->sc_offline = true;
-			sc->sc_hba_busy = false;
-			sc->sc_resetting = false;
-			return;
 		}
 	}
 
@@ -600,6 +646,9 @@ corv_get_pos_info(struct corv_softc *sc)
 		 * Dual-Bus / 16-ID mode vs. Combined / 8-ID legacy mode.
 		 * Require pos_4b != 0xFF before trusting extended fields.
 		 */
+		if (pi->pos_4b != 0xff)
+			sc->sc_ext_rate =
+			    (pi->pos_4b & CORV_POS7_FAST_EXT) ? 0 : 3;
 		if (pi->pos_4b != 0xff &&
 		    (pi->pos_4b & CORV_POS4B_SEPARATE_BUS)) {
 			sc->sc_separate_bus = true;
@@ -819,7 +868,89 @@ corv_alloc_ldn(struct corv_softc *sc, int bus, int target, int lun)
 	return lru_idx;
 }
 
+/*
+ * Issue FEATURE CONTROL (0x040C) on LDN 0xF (global) or a target LDN.
+ * On Corvette Rev 0x77, issuing on LDN 0xF updates timeout/ext_rate and clears
+ * cached firmware sync-negotiated state across all LDNs 0..14.
+ * Caller must hold sc_lock and (when ldn == CORV_LDN_HBA) sc_hba_busy.
+ */
+static int
+corv_feature_control_locked(struct corv_softc *sc, int ldn, uint16_t timeout_s,
+    uint8_t ext_rate)
+{
+	uint32_t imm;
+	int err;
+
+	imm = CORV_IMM_FEATURE_CTRL |
+	    (((uint32_t)(timeout_s & CORV_FEAT_TIMEOUT_MASK)) << 16) |
+	    (((uint32_t)(ext_rate & 0x07)) << (16 + CORV_FEAT_RATE_SHIFT));
+
+	err = corv_issue_cmd(sc, imm,
+	    CORV_ATTN_IMM_CMD | (uint8_t)(ldn & CORV_ISR_LDN_MASK));
+	if (err != 0)
+		return err;
+
+	if (ldn == CORV_LDN_HBA)
+		return corv_poll_hba(sc, CORV_CMD_TIMEOUT_US, CORV_ISR_IMM_OK);
+	return 0;
+}
+
+/*
+ * Update global sc_nosync and, on Corvette, issue FEATURE CONTROL (0x040C) on
+ * LDN 0xF to clear cached sync-negotiated flags on all LDNs so already-sync
+ * targets renegotiate cleanly on subsequent commands.
+ * Caller must hold sc_lock.
+ */
+static int
+corv_set_nosync_locked(struct corv_softc *sc, bool nosync)
+{
+	int err = 0;
+
+	sc->sc_nosync = nosync;
+	if (sc->sc_is_corvette && !sc->sc_offline && !sc->sc_resetting &&
+	    !sc->sc_hba_busy) {
+		uint32_t gen = sc->sc_reset_gen;
+		sc->sc_hba_busy = true;
+		err = corv_feature_control_locked(sc, CORV_LDN_HBA,
+		    sc->sc_fw_timeout, sc->sc_ext_rate);
+		if (sc->sc_reset_gen == gen && !sc->sc_offline)
+			sc->sc_hba_busy = false;
+		if (err != 0) {
+			aprint_error_dev(sc->sc_dev,
+			    "FEATURE CONTROL sync renegotiation failed (%d)\n",
+			    err);
+		}
+	}
+	return err;
+}
+
 #ifdef _KERNEL
+static int
+corv_sysctl_nosync(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node;
+	struct corv_softc *sc;
+	bool val;
+	int error;
+
+	node = *rnode;
+	sc = node.sysctl_data;
+
+	mutex_enter(&sc->sc_lock);
+	val = sc->sc_nosync;
+	mutex_exit(&sc->sc_lock);
+
+	node.sysctl_data = &val;
+	error = sysctl_lookup(SYSCTLFN_CALL(&node));
+	if (error || newp == NULL)
+		return error;
+
+	mutex_enter(&sc->sc_lock);
+	(void)corv_set_nosync_locked(sc, val);
+	mutex_exit(&sc->sc_lock);
+	return 0;
+}
+
 static void
 corv_sysctl_setup(struct corv_softc *sc)
 {
@@ -840,7 +971,8 @@ corv_sysctl_setup(struct corv_softc *sc)
 	(void)sysctl_createv(&sc->sc_clog, 0, NULL, NULL,
 	    CTLFLAG_READWRITE, CTLTYPE_BOOL, "nosync",
 	    SYSCTL_DESCR("Force asynchronous SCSI transfers (CORV_CMD_NO_SYNC)"),
-	    NULL, 0, &sc->sc_nosync, 0, CTL_HW, root_num, CTL_CREATE, CTL_EOL);
+	    corv_sysctl_nosync, 0, (void *)sc, 0, CTL_HW, root_num, CTL_CREATE,
+	    CTL_EOL);
 	(void)sysctl_createv(&sc->sc_clog, 0, NULL, NULL,
 	    CTLFLAG_READWRITE, CTLTYPE_BOOL, "nodisconnect",
 	    SYSCTL_DESCR("Disable SCSI disconnect (CORV_CMD_NO_DISCONNECT)"),
@@ -904,6 +1036,8 @@ corv_mca_attach(device_t parent, device_t self, void *aux)
 	sc->sc_is_corvette = (ma->ma_id == MCA_PRODUCT_IBM_SCSI2_FW);
 	sc->sc_nosync = (flags & CORV_FLAG_NOSYNC) != 0;
 	sc->sc_nodiscon = (flags & CORV_FLAG_NODISCON) != 0;
+	sc->sc_fw_timeout = CORV_FEAT_DEFAULT_TIMEOUT;
+	sc->sc_ext_rate = 3;	/* 200ns (5 MB/s) unless POS7 FAST_EXT is set */
 #ifdef SCSIDEBUG
 	sc->sc_debug = true;
 #else
@@ -1369,6 +1503,7 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 				int abort_wait = 500000;
 				uint32_t abort_gen = sc->sc_reset_gen;
 
+				/* Phase 1: IM_ABORT on target LDN */
 				ccb->ccb_flags |= CORV_CCB_ABORTING;
 				if (corv_issue_cmd(sc, CORV_IMM_ABORT,
 				    CORV_ATTN_IMM_CMD | (uint8_t)ldn) == 0) {
@@ -1383,10 +1518,35 @@ corv_scsipi_request(struct scsipi_channel *chan, scsipi_adapter_req_t req,
 						delay(1);
 					}
 				}
+				/* Phase 2: Surgical Device Reset on target LDN */
+				if (!sc->sc_offline &&
+				    sc->sc_reset_gen == abort_gen &&
+				    sc->sc_ldn[ldn].ldn_busy &&
+				    ccb->ccb_seq == cmd_seq) {
+					int devrst_wait = 500000;
+
+					ccb->ccb_flags |=
+					    CORV_CCB_DEV_RESETTING;
+					if (corv_issue_cmd(sc, CORV_IMM_RESET,
+					    CORV_ATTN_IMM_CMD |
+					    (uint8_t)ldn) == 0) {
+						while (devrst_wait-- > 0 &&
+						    !sc->sc_offline &&
+						    sc->sc_reset_gen == abort_gen &&
+						    ((sc->sc_ldn[ldn].ldn_busy &&
+						      ccb->ccb_seq == cmd_seq) ||
+						     sc->sc_ldn[ldn].ldn_abort_ack_pending)) {
+							(void)corv_intr_locked(
+							    sc, NULL);
+							delay(1);
+						}
+					}
+				}
 				/*
-				 * If abort or delayed abort ack did not arrive,
-				 * escalate to hardware reset BEFORE releasing
-				 * DMA maps or returning the LDN to service.
+				 * Phase 3: If abort/device reset or delayed
+				 * abort ack did not arrive, escalate to HBA
+				 * reset BEFORE releasing DMA maps or returning
+				 * the LDN to service.
 				 */
 				if (!sc->sc_offline &&
 				    sc->sc_reset_gen == abort_gen &&
@@ -1486,7 +1646,7 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 		return 1;
 	}
 
-	if (ldn >= CORV_LDN_MAX)
+	if (sc->sc_resetting || ldn >= CORV_LDN_MAX)
 		return 1;
 
 	/*
@@ -1597,21 +1757,73 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 			xs->error = XS_NOERROR;
 			xs->resid = (int)resid;
 			break;
-		default:
+		default: {
+			uint8_t dev_err = tsb->tsb_dev_error;
+			uint8_t cmd_err = tsb->tsb_cmd_error;
+			uint16_t flags = le16toh(tsb->tsb_retry_count);
+			uint16_t trace = le16toh(tsb->tsb_reserved2);
+			const char *errlog = (flags & CORV_TSB_FLAG_ERR_LOG) ?
+			    " [flash errlog]" : "";
+			const char *fault = NULL;
+
 			xs->status = tsb->tsb_dev_status;
 			xs->resid = (int)resid;
+
+			switch (dev_err) {
+			case CORV_DEV_ERR_TERM0:
+				fault = "Bus 0 termination power fault";
+				break;
+			case CORV_DEV_ERR_TERM1:
+				fault = "Bus 1 termination power fault";
+				break;
+			case CORV_DEV_ERR_DIFF0:
+				fault = "Bus 0 differential sense fault";
+				break;
+			case CORV_DEV_ERR_DIFF1:
+				fault = "Bus 1 differential sense fault";
+				break;
+			case CORV_DEV_ERR_PARITY:
+				fault = "SCSI bus parity error";
+				break;
+			case CORV_DEV_ERR_BUS_FREE:
+				fault = "unexpected SCSI bus free";
+				break;
+			default:
+				break;
+			}
+			if (fault == NULL) {
+				if (cmd_err == CORV_CMD_ERR_DMA_0 ||
+				    cmd_err == CORV_CMD_ERR_DMA_2 ||
+				    event == CORV_ISR_HW_FAIL)
+					fault = "MCA host-bus DMA error";
+				else if (cmd_err == CORV_CMD_ERR_TIMEOUT)
+					fault =
+					    "adapter command watchdog timeout";
+			}
+			if (fault != NULL) {
+				aprint_error_dev(sc->sc_dev,
+				    "%s on ldn %u (bus %d target %d lun %d, "
+				    "evt=0x%02x dev_err=0x%02x cmd_err=0x%02x "
+				    "trace=0x%04x)%s\n",
+				    fault, ldn, sc->sc_ldn[ldn].ldn_bus,
+				    sc->sc_ldn[ldn].ldn_target,
+				    sc->sc_ldn[ldn].ldn_lun, event, dev_err,
+				    cmd_err, trace, errlog);
+			}
 			if (sc->sc_debug) {
 				aprint_verbose_dev(sc->sc_dev,
 				    "TSB err ldn=%u evt=0x%02x end=0x%04x "
-				    "dev_st=0x%02x cmd_st=0x%02x dev_err=0x%02x "
-				    "cmd_err=0x%02x resid=%u\n",
+				    "flags=0x%04x dev_st=0x%02x cmd_st=0x%02x "
+				    "dev_err=0x%02x cmd_err=0x%02x "
+				    "trace=0x%04x resid=%u%s\n",
 				    ldn, event, le16toh(tsb->tsb_end_status),
-				    tsb->tsb_dev_status, tsb->tsb_cmd_status,
-				    tsb->tsb_dev_error, tsb->tsb_cmd_error,
-				    resid);
+				    flags, tsb->tsb_dev_status,
+				    tsb->tsb_cmd_status, dev_err, cmd_err,
+				    trace, resid, errlog);
 			}
-			if (tsb->tsb_dev_error == 0x10 ||
-			    tsb->tsb_cmd_error == 0x10) {
+
+			if (dev_err == CORV_DEV_ERR_SELTIMEOUT ||
+			    cmd_err == CORV_DEV_ERR_SELTIMEOUT) {
 				/*
 				 * Selection timeout: IBM Spock/Corvette TSB
 				 * reports 0x10 in dev_error (and may also set
@@ -1619,6 +1831,12 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 				 */
 				xs->status = SCSI_OK;
 				xs->error = XS_SELTIMEOUT;
+			} else if (cmd_err == CORV_CMD_ERR_TIMEOUT) {
+				xs->status = SCSI_OK;
+				xs->error = XS_TIMEOUT;
+			} else if (dev_err == CORV_DEV_ERR_BUS_RESET) {
+				xs->status = SCSI_OK;
+				xs->error = XS_RESET;
 			} else if (xs->status == SCSI_CHECK) {
 				/*
 				 * NetBSD scsipi(9) requires XS_BUSY +
@@ -1632,6 +1850,7 @@ corv_intr_locked(struct corv_softc *sc, uint8_t *ldnp)
 				xs->error = XS_DRIVER_STUFFUP;
 			}
 			break;
+		}
 		}
 	}
 
@@ -1715,9 +1934,30 @@ corv_timeout(void *arg)
 		}
 	}
 
+	if ((ccb->ccb_flags & CORV_CCB_DEV_RESETTING) == 0) {
+		/*
+		 * Phase 2: Surgical single-LDN Device Reset (0x0400 on target
+		 * LDN) before escalating to adapter-wide reset.
+		 */
+		aprint_error_dev(sc->sc_dev,
+		    "abort failed/timed out on ldn %d, issuing device reset\n",
+		    ldn);
+
+		ccb->ccb_flags |= CORV_CCB_DEV_RESETTING | CORV_CCB_ABORTING;
+		if (corv_issue_cmd(sc, CORV_IMM_RESET,
+		    CORV_ATTN_IMM_CMD | (uint8_t)ldn) == 0) {
+			ccb->ccb_armed = true;
+			callout_reset(&ccb->ccb_timeout,
+			    mstohz(CORV_ABORT_TIMEOUT_MS), corv_timeout, ccb);
+			mutex_exit(&sc->sc_lock);
+			return;
+		}
+	}
+
 	/*
-	 * Phase 2: Abort submission failed or abort acknowledgement timed out.
-	 * Escalate to hardware reset to halt all DMA before freeing resources.
+	 * Phase 3: Device reset submission failed or timed out.
+	 * Escalate to soft adapter reset -> hardware reset -> POS2 isolation
+	 * to halt all DMA before freeing resources.
 	 */
 	corv_hba_reset_locked(sc, ldn);
 	mutex_exit(&sc->sc_lock);

@@ -46,10 +46,21 @@ via
 Serialization of 1-, 2-, and 3-byte write transfers to mitigate the
 Corvette concurrent short-write hardware erratum.
 .It
-Per-command callout timeout recovery via
+Per-command callout timeout recovery with surgical 4-tier escalation:
 .Dv IM_ABORT_IMM_CMD
 .Pq Li 0x040F
-with hardware reset and MCA POS2 slot-isolation escalation.
+to single-LDN Device Reset
+.Pq Li 0x0400
+to Corvette soft adapter reset
+.Pq Li 0x0400 No on LDN Li 0xF
+to hardware reset
+.Pq Li BCR No bit 7
+and MCA POS2 slot isolation.
+.It
+Unconditional console reporting of physical SCSI bus and host-bus faults
+(Bus 0/1 termination power, differential sense, SCSI parity, unexpected bus
+free, MCA host-bus DMA errors, and adapter command watchdog timeouts) along
+with the Rev 0x77 firmware trace word and flash error-log indicator.
 .It
 Clean
 .Xr pmf 9
@@ -89,6 +100,13 @@ when compiled with
 .Cd options SCSIDEBUG ) .
 .It Va hw.corvN.nosync
 Toggle forced asynchronous SCSI transfers at runtime.
+On Corvette adapters, updating this variable immediately issues
+.Dv FEATURE CONTROL
+.Pq Li 0x040C
+on LDN
+.Li 0xF
+to clear cached firmware synchronous-negotiation state so already-negotiated
+targets renegotiate cleanly on subsequent commands.
 .It Va hw.corvN.nodisconnect
 Toggle disabled SCSI disconnect/reconnect at runtime.
 .El

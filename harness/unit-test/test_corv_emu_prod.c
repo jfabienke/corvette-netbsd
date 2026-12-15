@@ -664,7 +664,132 @@ main(void)
 	assert(g_ram[0x2000] == 0xcc); /* No TSB written on any 0xE0 rejection */
 	printf("[PASS] E15 (F6): 0x241F rejects CDB>12, odd CDB len, and Group 2 cdb_len=0 (ISR 0xE0, no TSB)\n");
 
+	/* ---- E16 (Tier 1): CMD_RESET (0x0400) on target LDN & LDN 0xF (Soft Adapter Reset) ---- */
+	/* Unassigned LDN 5 -> 0xC5 with last_cmd_error=0x0A */
+	c->last_cmd_error = 0;
+	corv_io_writel(0, CMD_RESET, c);
+	corv_io_writeb(4, ATTN_IMM_CMD | 5, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_FAIL | 5));
+	corv_io_writeb(4, ATTN_EOI | 5, c);
+	assert(c->last_cmd_error == 0x0a);
+
+	/* Map LDN 2 -> Bus 0 target 5; establish sync_negotiated on target 4 and target 5 */
+	corv_io_writel(0, CMD_ASSIGN | (2u << 16) | (5u << 20), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+
+	memset(&scb, 0, sizeof(scb));
+	scb.command = CMD_SEND_OTHER_SCSI; /* NO_SYNC clear -> sets sync_negotiated */
+	scb.enable = ENABLE_RD;
+	scb.lba_or_cdblen = 10;
+	scb.buf_addr = 0x14000;
+	scb.buf_len = 512;
+	scb.tsb_addr = 0x2000;
+	scb.u2.cdb[0] = 0x28;
+	memcpy(g_ram + 0x100, &scb, sizeof(scb));
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 2, c);
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 2));
+	corv_io_writeb(4, ATTN_EOI | 2, c);
+	assert(c->sync_negotiated[0][4] == 1 && c->sync_negotiated[0][5] == 1);
+
+	/* Queue active SCBs on BOTH LDN 0 and LDN 2; Device Reset LDN 0 only */
+	memset(g_ram + 0x2000, 0x55, sizeof(tsb)); /* Sentinel: Device Reset writes NO TSB */
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 2, c);
+	assert(c->active_count == 2 && c->ldn[0].active && c->ldn[2].active);
+
+	corv_io_writel(0, CMD_RESET, c);
+	corv_io_writeb(4, ATTN_IMM_CMD | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	assert(!c->ldn[0].active && c->ldn[2].active && c->active_count == 1);
+	assert(c->sync_negotiated[0][4] == 0 && c->sync_negotiated[0][5] == 1);
+	assert(g_ram[0x2000] == 0x55); /* No TSB written */
+
+	/* LDN 2 still completes normally */
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 2));
+	corv_io_writeb(4, ATTN_EOI | 2, c);
+	assert(c->active_count == 0);
+
+	/* Now test Soft Adapter Reset (0x0400 on LDN 0xF): cancels all, clears irq_queue, keeps mappings */
+	c->sync_negotiated[0][4] = 1;
+	c->sync_negotiated[0][5] = 1;
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 2, c);
+	corv_raise_irq(c, 1, IRQ_TYPE_SCB_COMPLETE); /* Pending ISR + queued IRQ to flush */
+	corv_raise_irq(c, 3, IRQ_TYPE_SCB_COMPLETE);
+	assert(c->active_count == 2 && c->irq_q_count == 1);
+
+	corv_io_writel(0, CMD_RESET, c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	assert(c->irq_q_count == 0);
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(!(c->status & STATUS_IRQ) && g_irq_level == 0);
+	assert(!c->ldn[0].active && !c->ldn[2].active && c->active_count == 0);
+	assert(!c->callback_timer.active);
+	assert(c->sync_negotiated[0][4] == 0 && c->sync_negotiated[0][5] == 0);
+	assert(c->ldn[0].mapped == 1 && c->ldn[0].target == 4 &&
+	       c->ldn[2].mapped == 1 && c->ldn[2].target == 5);
+	printf("[PASS] E16 (Tier 1): CMD_RESET (0x0400) single-LDN & Soft Adapter Reset (0xAF) verified\n");
+
+	/* ---- E17 (Tier 1): CMD_FEATURE_CTRL (0x040C) sync clear, Separate reject 0xEF & Combined clamp ---- */
+	/* Establish sync_negotiated on target 4 */
+	corv_io_writel(0, 0x100, c);
+	corv_io_writeb(4, ATTN_LONG_SCB | 0, c);
+	corv_timer_callback(c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_SCB_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	assert(c->sync_negotiated[0][4] == 1);
+
+	/* Separate Mode with pos4b & 0x04 == 0: ext_rate=0 (<3) MUST reject with 0xEF */
+	assert(c->separate_bus == 1 && (c->pos_regs[7] & 0x04) == 0);
+	corv_io_writel(0, CMD_FEATURE_CTRL | (60u << 16) | (0u << 29), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_CMD_ERR | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->sync_negotiated[0][4] == 1); /* Rejected cmd did not mutate state */
+
+	/* Separate Mode with ext_rate=3: succeeds (0xAF), updates timeouts, clears sync_negotiated */
+	corv_io_writel(0, CMD_FEATURE_CTRL | (60u << 16) | (3u << 29), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->global_timeout == 60 && c->ldn[0].timeout == 60 &&
+	       c->ext_sync_rate == 3 && c->sync_negotiated[0][4] == 0);
+
+	/* Combined Mode (pos4b = 0x00): ext_rate=1 (<3) clamps to 3, clears sync, posts 0xAF */
+	c->sync_negotiated[0][4] = 1;
+	corv_mca_write(7, 0x00, c);
+	corv_io_writel(0, CMD_FEATURE_CTRL | (50u << 16) | (1u << 29), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | CORV_LDN_HBA, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | CORV_LDN_HBA));
+	corv_io_writeb(4, ATTN_EOI | CORV_LDN_HBA, c);
+	assert(c->global_timeout == 50 && c->ext_sync_rate == 3 &&
+	       c->sync_negotiated[0][4] == 0);
+
+	/* Per-LDN FEATURE_CTRL on LDN 0 updates only LDN 0 timeout and posts 0xA0 */
+	corv_io_writel(0, CMD_FEATURE_CTRL | (90u << 16), c);
+	corv_io_writeb(4, ATTN_IMM_CMD | 0, c);
+	assert(corv_io_readb(6, c) == (IRQ_TYPE_IMM_COMPLETE | 0));
+	corv_io_writeb(4, ATTN_EOI | 0, c);
+	assert(c->ldn[0].timeout == 90 && c->global_timeout == 50);
+	printf("[PASS] E17 (Tier 1): CMD_FEATURE_CTRL (0x040C) sync clear, Separate 0xEF reject & Combined clamp\n");
+
 	corv_close(c);
-	printf("ALL 15 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
+	printf("ALL 17 PRODUCTION EMULATOR REGRESSION TESTS PASSED.\n");
 	return 0;
 }
