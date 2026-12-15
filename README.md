@@ -1,18 +1,85 @@
 # IBM "Corvette" SCSI-2 Fast/Wide Adapter/A (`0x8EFC`) — NetBSD Driver & 86Box Harness
 
-Development workspace for a NetBSD-current (`i386`, endian-clean for `rs6000`) MCA SCSI driver targeting the IBM PS/2 SCSI-2 Fast/Wide Adapter/A ("Corvette", MCA ID `0x8EFC`) and IBM SCSI-2 Differential Fast/Wide Adapter/A ("Corvette Turbo"), alongside a two-stage 86Box emulation harness.
+Development workspace for a NetBSD-current (`i386`, endian-clean for `rs6000`) MCA SCSI host bus adapter driver (`corv(4)`) targeting the IBM PS/2 SCSI-2 Fast/Wide Adapter/A ("Corvette", MCA ID `0x8EFC`) and IBM SCSI-2 Differential Fast/Wide Adapter/A ("Corvette Turbo"), alongside a clean-room Rev `0x77` microcode specification and a two-stage 86Box emulation harness.
+
+| Area | Status | Notes |
+| :--- | :--- | :--- |
+| **Driver Architecture** | Mature | Interrupt-driven (`IST_LEVEL`) + polled (`XS_CTL_POLL`), 15 openings, dynamic 15-LDN LRU allocator |
+| **DMA & Errata** | Verified | 32-bit zero-copy `mca32_bus_dma_tag` (17 S/G segments, 24-bit fallback) + 1/2/3-byte write erratum barrier |
+| **Firmware Ground Truth** | Clean-room Rev `0x77` | Exact `GET_POS_INFO`, `REMOVE_ALL` / `ASSIGN` Bit 28, single-IRQ `ABORT`/`RESET`, `0x3F → 0x0F` POST drain |
+| **Fault Containment** | 4-Tier + HBA Resync | `ABORT` → Device Reset → Soft Adapter Reset → Hardware Reset → MCA `POS2` slot isolation (`F7`–`F10` resolved) |
+| **Observability** | Built-In | 9 `evcnt(9)` counters, VPD1 + rev banner, `SCB 0x07` HBA TSB readback, `hw.corvN.*` sysctls, live `SCB 0x2A` `ldn_audit` |
+| **Dual-Bus Emulation** | Host + Live VM (`96/96`) | Both `scsibus0` (Internal) and `scsibus1` (External) verified in 86Box with cold-reboot read-only `fsck_ffs -fn` |
+| **Physical Hardware** | **Testers Wanted** | Seeking IBM PS/2 Model 90/95, 8590/8595, 9576/9577, 9585, and PC Server 500 owners with `0x8EFC` HBAs |
+
+---
+
+## Call for Hardware Testers (IBM PS/2 & `0x8EFC` Corvette Owners Wanted!)
+
+`corv(4)` has passed **96/96** host-side protocol, production-driver, production-emulator, and combined integration tests (under GCC, Clang, and ASan/UBSan) as well as full-system NetBSD 11.99.11 Stage 1 Spock (`0x8EFF`) and Stage 2 dual-bus Corvette (`0x8EFC`) validation in 86Box. **We now need testers who own real Micro Channel hardware and an IBM Corvette HBA to help qualify Stage 3 on physical silicon.**
+
+### Hardware Configurations Needed
+- **Systems**: IBM PS/2 **Model 90 / 95** (`8590`, `8595`, `9590`, `9595`), **Model 76 / 77** (`9576`, `9577`), **Model 85** (`9585-K/N` integrated Type 2 planar Corvette), **PC Server 500**, or any 32-bit MCA PS/2 supporting `@8EFC.ADF` (8 KB NVRAM). *(Regression logs from IBM "Spock" `0x8EFF`/`0x8EFE` owners on Model 80/90/95 are also welcome!)*
+- **Adapters (`MCA ID 0x8EFC`)**:
+  - Single-Ended **IBM PS/2 SCSI-2 Fast/Wide Adapter/A** ("Corvette", e.g., FRU `92F0160`)
+  - High-Voltage Differential **IBM SCSI-2 Differential Fast/Wide Adapter/A** ("Corvette Turbo" / Enhanced DE, e.g., FRU `52G3380`)
+  - Any microcode revision (`Rev 7.1`, `Rev 7.7` / `0x077`, `Rev C9`, or earlier) and either `@8EFC.ADF` bus mode (**`Separate`** factory default or **`Combined`**)
+- **Targets**: Physical 8-bit Narrow or 16-bit Wide SCSI-2 hard drives, SCSI CD-ROMs, tape/removable drives, external enclosures, or solid-state SCSI emulators (ZuluSCSI / BlueSCSI).
+
+### Safe Hardware Test Protocol
+1. **Boot Read-Only First (Zero Risk to Existing Disks)**:
+   - Build (or request via GitHub Issues) the single-disk **1.44 MB** (`build-test-floppy.sh`) or **2.88 MB ED** (`FLOPPY_KB=2880 build-test-floppy.sh`, retains full DDB symbols) boot floppy or bootable CD-ROM ISO (`build-test-iso.sh`). Both already contain the patched NetBSD `/boot` (`INT 15h AH=0xC7` stack-overflow fix).
+   - Disconnect irreplaceable disks or hardware write-protect your target media. On **PS/2 Model 95**, pick the boot menu entry with **`userconf disable fdc`** (avoids the NetBSD ISA `fdc0` level-triggered IRQ 6 probe hang) or **`Serial com0 9600`** to log over null-modem serial.
+2. **Collect One-Shot Telemetry**:
+   - At the shell prompt, capture serial output or screen photos of:
+     ```sh
+     dmesg | grep -E 'mca0|corv0|scsibus|sd|cd|st'
+     sysctl hw.corv0
+     vmstat -e | grep corv0
+     dd if=/dev/rsd0d of=/dev/null bs=65536 count=64
+     ```
+   - `corv0` automatically decodes firmware revision, Extended POS, DMA pacing, Flash VPD1, slot width (`32-bit zero-copy` vs `24-bit bounce-safe`), and live hardware-to-driver LDN table parity (`hw.corv0.ldn_audit`).
+3. **Writable Qualification (Disposable / Sacrificial Media Only!)**:
+   - Only after read-only verification succeeds — and **strictly on a spare disk or disposable ZuluSCSI SD image clone** — test `newfs`, large file copies + `sha256`, clean shutdown (`halt`, exercising `corv_shutdown()`), cold power-cycle, and forced read-only `fsck_ffs -fn`.
+   - *ZuluSCSI RP2040 tip*: If an RP2040 target stalls during `10 MB/s` Fast synchronous writes (`dev_err=0x01 cmd_err=0x24`), run `sysctl -w hw.corv0.nosync=1` to clear Corvette's cached SDTR state live from NetBSD without pulling the SD card or editing `zuluscsi.ini`.
+4. **How to Report Results**:
+   - Open an issue on [**`jfabienke/corvette-netbsd` Issues**](https://github.com/jfabienke/corvette-netbsd/issues) with your PS/2 model, CPU/RAM complex, Corvette FRU & firmware revision, `@8EFC.ADF` configuration (`Separate` vs `Combined`), attached SCSI targets, and serial log or CRT/LCD photos.
+
+---
 
 ## Key Features (`corv_mca.c` & Stage 2 `scsi_corvette.c`)
 
-Compared to minimal early bring-up prototypes (such as polled, read-only, single-target / 8-target / 1-LUN drivers like `ibmsc0`), `driver/corv_mca.c` and the Stage 2 86Box `harness/stage2-corvette/scsi_corvette.c` emulator already implement:
+- **Interrupt-driven + polled I/O**: Shared `IST_LEVEL` MCA interrupts with `BSR_BUSY` / `0xFF` floating-bus guards and `IM_EOI` (`0xE0`), plus full `XS_CTL_POLL` polled completion for early boot and crash dumps.
+- **True 32-bit zero-copy bus-master DMA**: Adds `mca32_bus_dma_tag` (zero bounce copies up to 4 GB on 32-bit MCA slots confirmed only after validating adapter ID, `pos_2`, `connector_size` sentinel `0x0077` vs `0x1077`, and Rev `0x77` header bounds in `GET_POS_INFO`, with conservative 24-bit fallback whenever slot capability is uncertain or on 16-bit slots / Spock) and `17` scatter-gather (`IM_POINTER_TO_LIST`) segments per LDN (matching Rev `0x77`'s exact `0x88`-byte hardware limit while mapping unaligned 64 KB `MAXPHYS` transfers in a single SCB with zero copies).
+- **Full `scsipi(9)` pass-through & erratum mitigation**: Supports all SCSI-2 device classes (`sd` fixed/removable disks, `cd` CD-ROMs, `st` tape, `ss` scanners, `scsictl`) via `0x241F` Long SCB with automatic `sc_erratum_barrier` serialization of 1-, 2-, and 3-byte `DATA OUT` transfers to prevent the Corvette concurrent short-write hardware erratum.
+- **Dynamic 15-LDN LRU mapping & true Dual-Bus Separate/Combined Mode**: Maps up to **2 independent 16-target Wide channels × 8 LUNs** (`scsibus0` internal + `scsibus1` external with independent Bus 0/1 host SCSI IDs and `ASSIGN` Bit 28 `0x10000000` bus routing in `@8EFC.ADF`'s factory-default Separate Mode when `pos_4b & 0x08`, or 1 channel × 8 targets in Combined Mode) across the adapter's 15 target LDNs (`0x0–0xE`), issuing a single `REMOVE_ALL` (`Bit 23 = 1`) on Corvette attach/reset and direct idle-LDN overwrite (`CORV_ASSIGN_SET`) during LRU eviction so active I/O never hits `0xCF`.
+- **Safe 4-tier timeout escalation, HBA resynchronization & PMF shutdown**:
+  ```text
+  Command timeout
+      └── Phase 1: IM_ABORT (0x040F)           [halts single LDN DMA, preserves all peers]
+            └── Phase 2: Device Reset (0x0400) [resets single target LDN, preserves peers]
+                  └── Phase 3: Soft Adapter Reset (0x0400 on LDN 0xF -> 0xAF)
+                        └── Phase 4: BCR Hardware Reset (0x0F / transient 0x3F->0x0F drain)
+                              └── Terminal: MCA POS2 Slot Isolation (retains DMA if unisolated)
+  ```
+  Retains caller `bus_dmamap_t` ownership until hardware DMA quiescence is proven, resynchronizes the HBA (`corv_hba_reset_locked()`) if any submitted `LDN 0xF` control command times out so a stale `0xAF` can never validate a rejected mapping, restores user `pacing`/`fw_timeout` across hardware resets, preserves original SCSI status (`SCSI_CHECK` → `XS_BUSY`) when a completed SCB races `IM_ABORT`, and registers a `pmf_device_register1()` shutdown hook (`corv_shutdown()`).
+- **Hardware telemetry, `evcnt(9)`, `sysctl` & live LDN-map audit**: Attaches 9 `evcnt(9)` hardware health counters visible via `vmstat -e` (`dma_retries`, `dma_errors`, `scsi_parity`, `fw_timeouts`, `aborts`, `dev_resets`, `soft_resets`, `hw_resets`, `ldn_evictions`), decodes microcode revision (`rev 0x077`), Extended POS config, DMA pacing, and Flash VPD1 on attach, performs `SCB 0x07` HBA TSB readback on rejected immediate commands under `sc_debug`, supports `cf_flags` (`0x01`/`0x02`/`0x04`) & `ADAPTER_REQ_SET_XFER_MODE`, and exposes live `hw.corvN.{debug,nosync,nodisconnect,pacing,fw_timeout,ldn_audit}` sysctls.
+- **Big-endian wire-format portability (`rs6000` groundwork)**: Strictly little-endian wire structures (`htole16`/`htole32`/`le16toh`/`le32toh`) across `corv_scb`, `corv_sge`, `corv_tsb`, and `corv_pos_info`, alongside a draft `GENERIC_CORVETTE_RS6000` config (pending machine-independent MCA `bus_dma(9)` support in NetBSD's `rs6000` port).
 
-- **Interrupt-driven + polled I/O**: Shared `IST_LEVEL` MCA interrupts with `BSR_BUSY` synchronization and `IM_EOI` (`0xE0`), plus full `XS_CTL_POLL` polled completion for early boot / crash dumps.
-- **True 32-bit zero-copy bus-master DMA**: Adds `mca32_bus_dma_tag` (zero bounce copies up to 4 GB on 32-bit MCA slots confirmed only after validating adapter ID, `pos_2`, `connector_size` sentinel `0x0077` vs `0x1077`, and Rev `0x77` header bounds in `GET_POS_INFO`, with conservative 24-bit fallback whenever slot capability is uncertain or on 16-bit slots / Spock) and `17` scatter-gather (`IM_POINTER_TO_LIST`) segments per LDN (matching Rev `0x77`'s exact `0x88`-byte hardware limit while still mapping unaligned 64 KB `MAXPHYS` transfers with zero copies).
-- **Full read/write with erratum mitigation**: Full scatter-gather DMA read/write support with automatic serialization of 1-, 2-, and 3-byte writes to prevent the Corvette concurrent short-write hardware erratum (verified live via raw `SCIOCCOMMAND` `corv_shortwrite` paired with `scsi_corvette.c`'s erratum trap and serialization log).
-- **Dynamic 15-LDN LRU mapping & true Dual-Bus Separate/Combined Mode**: Maps up to **2 independent 16-target Wide channels × 8 LUNs** (`scsibus0` internal + `scsibus1` external with independent Bus 0/1 host SCSI IDs and `ASSIGN` Bit 28 `0x10000000` bus routing in Separate Mode when `pos_4b & 0x08`, or 1 channel × 8 targets in Combined Mode) across the adapter's 15 target LDNs (`0x0–0xE`), issuing a single `REMOVE_ALL` (`Bit 23 = 1`) on Corvette attach/reset and direct idle-LDN overwrite (`CORV_ASSIGN_SET`) during LRU eviction so active I/O never hits `0xCF`.
-- **Safe 4-tier timeout, soft-reset, shutdown & offline recovery**: Per-CCB `callout_t` timers with `ldn_draining` race protection, surgical **4-tier escalation** (`IM_ABORT 0x040F` → single-target `IM_RESET 0x0400` Device Reset → `0x0400` Soft Adapter Reset on LDN `0xF` → `BCR` Hardware Reset `0x0F`/`0x3F` → MCA `POS2` slot isolation, halting via explicit `panic()` if DMA isolation cannot be confirmed during `XS_CTL_POLL`), Rev `0x77` single-IRQ abort race handling (with Spock delayed-ack timer preserved), accurate TSB error classification (`cmd_error 0x21` → `XS_TIMEOUT`, `dev_error 0x01` → `XS_RESET`, unconditional physical bus-fault/trace/flash-errlog reporting), and a `pmf_device_register1()` shutdown hook (`corv_shutdown()`).
-- **Hardware telemetry, `evcnt(9)`, `sysctl` & live LDN-map audit**: Attaches 9 `evcnt(9)` hardware health counters visible via `vmstat -e` (`dma_retries`, `dma_errors`, `scsi_parity`, `fw_timeouts`, `aborts`, `dev_resets`, `soft_resets`, `hw_resets`, `ldn_evictions`), decodes microcode revision (`rev 0x077`), Extended POS config, DMA pacing, and Flash VPD1 on attach, performs `SCB 0x07` HBA TSB readback on rejected immediate commands under `sc_debug`, supports `cf_flags` (`0x01`/`0x02`/`0x04`) & `ADAPTER_REQ_SET_XFER_MODE`, and exposes live `hw.corvN.{debug,nosync,nodisconnect,pacing,fw_timeout,ldn_audit}` sysctls (with `nosync` issuing `FEATURE CONTROL 0x040C` to clear cached SDTR state, `pacing` tuning `0x040D` 25–100%, `fw_timeout` tuning `0x040C` 0–8191s, and `ldn_audit` verifying hardware/software parity via `SCB 0x2A`).
-- **Big-endian wire-format portability (`rs6000` groundwork)**: Strictly little-endian wire structures (`htole16`/`htole32`/`le16toh`/`le32toh`) across `corv_scb`, `corv_sge`, `corv_tsb`, and `corv_pos_info`, alongside a draft `GENERIC_CORVETTE_RS6000` config. Note: NetBSD's `rs6000` port still lists machine-independent MCA `bus_dma(9)` support as outstanding, so RS/6000 hardware bring-up is a separate porting milestone beyond `i386` Stage 3.
+### Comparison with `davepl/Corvette` (`ibmsc`)
+
+Dave W. Plummer independently brought up NetBSD 11.1 on a physical 64 MiB IBM PS/2 Model 95 using his experimental [`davepl/Corvette`](https://github.com/davepl/Corvette) (`ibmsc`) driver, confirming three real-machine PS/2 Model 95 boot behaviors (`getextmemx.c` `INT 15h AH=0xC7` stack overflow, `fdc0` IRQ 6 hang, and RP2040 ZuluSCSI `10 MB/s` Fast-sync write errors `SCB 0x1c82, status 00/0c, error 01/24` — decoded by our Rev `0x77` TSB table as `CORV_DEV_ERR_BUS_RESET` + `CORV_CMD_ERR_BUS_HUNG`). The two implementations target different scopes:
+
+| Capability | `davepl/Corvette` (`ibmsc`) | `corv(4)` (`driver/corv_mca.c`) |
+| :--- | :--- | :--- |
+| **Adapters** | Corvette `0x8EFC` only | Corvette `0x8EFC` + Spock `0x8EFF` / `0x8EFE` |
+| **Execution & Openings** | Polled only (`SCSIPI_ADAPT_POLL_ONLY`, IRQ masked), `1` opening | Interrupt-driven (`IST_LEVEL` + `IM_EOI`) + `XS_CTL_POLL`, `15` openings |
+| **DMA Path** | Single `< 16 MiB` bounce buffer (`65,024 B`); CPU `memcpy` on all I/O; 64 KiB split into 2 SCBs | **32-bit zero-copy DMA** (`mca32_bus_dma_tag` up to 4 GB) + **17-entry hardware S/G** (single SCB, zero `memcpy`) |
+| **Bus Mode (`@8EFC.ADF`)** | Combined Mode only (1 bus, IDs `0..7`, `LUN 0`); **fails attach in factory-default Separate Mode** | **Both Separate Mode** (`scsibus0` + `scsibus1`, 16 Wide IDs × 8 LUNs each, `ASSIGN` Bit 28) **and Combined Mode** |
+| **Device & CDB Support** | 512-byte fixed disks only (hides CD-ROMs/removable media; blocks `MODE SELECT` & `SCIOCCOMMAND`) | Full `scsipi(9)` CDB pass-through (`sd`, `cd`, `st`, `ss`, `scsictl`) with 1/2/3-byte write erratum serialization |
+| **Sync Quirk Control** | Requires offline `zuluscsi.ini` `MaxSyncSpeed = 0` edit | Live NetBSD control via `sysctl hw.corv0.nosync=1` (`0x0040` + `0x040C` SDTR cache clear) & `cf_flags` |
+| **Timeout Recovery** | Quarantines adapter offline until power-off (`dead = true`, `BCR = 0`) | 4-tier escalation (`ABORT` → Device Reset → Soft Reset → HW Reset → `POS2` isolation) |
+| **Telemetry & Audit** | Error hex dump on failure | 9 `evcnt(9)` counters, VPD1/rev decode, `SCB 0x07` TSB readback, `SCB 0x2A` live `ldn_audit`, `pmf` shutdown |
 
 ## Workspace Layout
 
@@ -158,6 +225,6 @@ CORV_DMESG_CLEAN_OK
 
 1. **Stage 1 (Spock Bring-Up)** — *Completed*: Live 86Box smoke boot (`harness/stage1-spock/run_spock_smoke.py`) against upstream `scsi_spock.c` (`0x8EFF`) validating 24-bit bounce-safe DMA, `hw.corv0.*` sysctls, dynamic LDN `ASSIGN`, and root-on-`sd0a` R/W.
 2. **Stage 2 (Corvette Emulation & Hardened Full-System Validation)** — *Completed (`S2.1`–`S2.9` PASS)*: Patched 86Box with `scsi_corvette.c` (`0x8EFC`, Rev `0x77` `GET_POS_INFO` & extended POS, Dual-Bus Separate vs. Combined Mode, `ASSIGN` Bit 28 + `REMOVE_ALL`, 17-segment S/G DMA, erratum trap, round-robin LDN scheduling, FIFO completion queue, and opt-in fault injection) validating live NetBSD 11.99.11 boot with native `INT 15h AH=0xC7`, dual `scsibus0`/`scsibus1` attachment, root-on-Corvette, `newfs`, real concurrent 1/2/3-byte `SCIOCCOMMAND` erratum serialization, live `SCSI_BUSY`/`CHECK CONDITION`/`corv_timeout()` + `IM_ABORT_IMM_CMD` recovery, `pmf corv_shutdown()` halt, and cold-reboot forced read-only `fsck_ffs -fn` persistence.
-3. **Stage 3 (Real Hardware Validation — `i386` PS/2)** — *Ready*: Boot the byte-verified `PS2_CORVETTE` ISO (`build-test-iso.sh`) or single-disk 1.44 MB / 2.88 MB `ustarfs` floppy (`build-test-floppy.sh`, with patched `/boot`, `hw.corvN.*` sysctls, and Model 95 `userconf disable fdc` boot menu entry) on physical IBM PS/2 Model 90/95 and PC Server 500 hardware (starting with read-only media before writable disk tests).
+3. **Stage 3 (Real Hardware Validation — `i386` PS/2)** — *Ready — Testers Wanted*: Boot the byte-verified `PS2_CORVETTE` ISO (`build-test-iso.sh`) or single-disk 1.44 MB / 2.88 MB `ustarfs` floppy (`build-test-floppy.sh`, with patched `/boot`, `hw.corvN.*` sysctls, and Model 95 `userconf disable fdc` boot menu entry) on physical IBM PS/2 Model 90/95, 76/77, 85, and PC Server 500 hardware (see **Call for Hardware Testers** above; always start with read-only discovery before disposable writable media tests).
 4. **Stage 4 (RS/6000 Porting Milestone)** — *Separate Milestone*: Wire-format endianness (`htole*`/`le*toh`) is in place, but NetBSD's `rs6000` port still lists machine-independent MCA `bus_dma(9)` support as outstanding before RS/6000 7012 hardware bring-up can proceed.
 
